@@ -12,7 +12,12 @@ MAX_DOWNLOAD_RESULT_BYTES = 1024 * 1024 * 1024  # 1 GiB
 KNOWN_MODES: tuple[str, ...] = ("t2v", "fl2va", "ref2va")
 KNOWN_OUTPUT_MODALITIES: tuple[str, ...] = ("video",)
 FRAME_SLOTS: tuple[str, ...] = ("first_frame", "last_frame")
-REF_IMAGE_SLOTS: tuple[str, ...] = ("ref_image_1", "ref_image_2", "ref_image_3")
+#: The largest reference-image slot the public API publishes and the plugin
+#: registers (the node schema and this contract share the tuple below).
+MAX_REF_IMAGE_SLOTS = 30
+REF_IMAGE_SLOTS: tuple[str, ...] = tuple(
+    f"ref_image_{index}" for index in range(1, MAX_REF_IMAGE_SLOTS + 1)
+)
 KNOWN_MEDIA_SLOTS: frozenset[str] = frozenset(FRAME_SLOTS + REF_IMAGE_SLOTS)
 SUPPORTED_ENVELOPE_FIELDS: frozenset[str] = frozenset({"op", "mode", "model"})
 SUPPORTED_CLIENT_FIELDS: frozenset[str] = frozenset(
@@ -22,14 +27,13 @@ SUPPORTED_CLIENT_FIELDS: frozenset[str] = frozenset(
         "model",
         "prompt",
         "duration_seconds",
+        "aspect_ratio",
         "seed",
         "width",
         "height",
         "first_frame",
         "last_frame",
-        "ref_image_1",
-        "ref_image_2",
-        "ref_image_3",
+        *REF_IMAGE_SLOTS,
     }
 )
 MANDATORY_USER_FIELDS: frozenset[str] = frozenset({"prompt", "duration_seconds"})
@@ -44,6 +48,7 @@ class ModelCapability:
     sizes: tuple[tuple[int, int], ...]
     user_fields: tuple[str, ...]
     contract_version: str = "v1"
+    aspect_ratios: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -80,6 +85,11 @@ def validate_media_slots(slots: set[str], capability: ModelCapability) -> str:
 
     if "last_frame" in frames and "first_frame" not in frames:
         raise ContractError("first_frame_required")
+
+    if refs:
+        indices = sorted(int(s.rsplit("_", 1)[1]) for s in refs)
+        if indices != list(range(1, len(indices) + 1)):
+            raise ContractError("ref_image_gap")
 
     if refs:
         derived_mode = "ref2va"
@@ -140,6 +150,12 @@ def validate_create(body: object, capability: ModelCapability) -> dict:
     if raw_duration not in capability.durations:
         raise ContractError("invalid_duration")
 
+    if "aspect_ratio" in body and (
+        not isinstance(body["aspect_ratio"], str)
+        or body["aspect_ratio"] not in capability.aspect_ratios
+    ):
+        raise ContractError("invalid_aspect_ratio")
+
     if "seed" in body:
         raw_seed = body["seed"]
         if (
@@ -190,6 +206,8 @@ def validate_create(body: object, capability: ModelCapability) -> dict:
     }
     if "seed" in body:
         validated["seed"] = body["seed"]
+    if "aspect_ratio" in body:
+        validated["aspect_ratio"] = body["aspect_ratio"]
     if raw_width is not None and raw_height is not None:
         validated["width"] = raw_width
         validated["height"] = raw_height
@@ -322,6 +340,15 @@ def read_models(payload: object) -> tuple[ModelCapability, ...]:
             if not MANDATORY_USER_FIELDS <= user_field_set:
                 continue
 
+            raw_ratios = profile.get("aspect_ratios", ())
+            if (
+                not isinstance(raw_ratios, (list, tuple))
+                or any(not isinstance(r, str) or not r.strip() for r in raw_ratios)
+                or len(raw_ratios) != len(set(raw_ratios))
+                or ("aspect_ratio" in user_field_set and not raw_ratios)
+            ):
+                continue
+
             raw_profile_modes = profile.get("modes")
             if (
                 not isinstance(raw_profile_modes, (list, tuple))
@@ -374,6 +401,7 @@ def read_models(payload: object) -> tuple[ModelCapability, ...]:
                     sizes=tuple(sizes),
                     user_fields=tuple(user_fields),
                     contract_version=contract_version,
+                    aspect_ratios=tuple(raw_ratios),
                 )
             )
         except (TypeError, ValueError, AttributeError, KeyError, IndexError):

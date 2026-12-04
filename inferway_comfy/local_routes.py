@@ -24,6 +24,7 @@ from .credential_store import (
     list_profiles,
     normalize_api_key,
 )
+from .credentials import settings_provider
 
 _logger = logging.getLogger(__name__)
 
@@ -36,6 +37,9 @@ REASON_ORIGIN_REQUIRED = "origin_required"
 REASON_CONTENT_TYPE = "content_type"
 REASON_CONTENT_LENGTH = "content_length"
 REASON_REMOTE_NOT_ALLOWED = "remote_not_allowed"
+#: Hosted mode: a settings provider was installed, so the machine-local routes
+#: are closed even when the provider arrived *after* these routes registered.
+REASON_HOSTED = "hosted_mode"
 
 _ALLOWED_SEC_FETCH_SITE = frozenset({"same-origin", "none"})
 _JSON_CONTENT_TYPE = "application/json"
@@ -297,6 +301,8 @@ def register_local_credential_routes() -> None:
 
         @routes.get("/inferway/profiles")
         async def handle_get_profiles(request: web.Request) -> web.Response:
+            if settings_provider() is not None:
+                return web.json_response({"error": REASON_HOSTED}, status=403)
             rejected = guard("GET", request, allow_when_cors_open=True)
             if rejected is not None:
                 return rejected
@@ -306,6 +312,8 @@ def register_local_credential_routes() -> None:
 
         @routes.get("/inferway/credentials")
         async def handle_get_credentials(request: web.Request) -> web.Response:
+            if settings_provider() is not None:
+                return web.json_response({"error": REASON_HOSTED}, status=403)
             rejected = guard("GET", request)
             if rejected is not None:
                 return rejected
@@ -333,6 +341,8 @@ def register_local_credential_routes() -> None:
 
         @routes.post("/inferway/credentials")
         async def handle_post_credentials(request: web.Request) -> web.Response:
+            if settings_provider() is not None:
+                return web.json_response({"error": REASON_HOSTED}, status=403)
             rejected = guard("POST", request)
             if rejected is not None:
                 return rejected
@@ -369,6 +379,8 @@ def register_local_credential_routes() -> None:
 
         @routes.post("/inferway/credentials/delete")
         async def handle_post_delete(request: web.Request) -> web.Response:
+            if settings_provider() is not None:
+                return web.json_response({"error": REASON_HOSTED}, status=403)
             rejected = guard("POST", request)
             if rejected is not None:
                 return rejected

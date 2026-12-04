@@ -30,6 +30,59 @@ def _static_model_options() -> list[str]:
     return []
 
 
+def _static_writing_options() -> list[str]:
+    """Static writing options; the blank entry means "use the default"."""
+    try:
+        from .inferway_comfy.nodes_extra import writing_model_options
+
+        return writing_model_options()
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning(
+            "Inferway static writing options unavailable: %s", type(exc).__name__
+        )
+        return [""]
+
+
+def _static_choices(selector: str | None) -> list[str]:
+    """The options each combo already carries when discovery cannot answer."""
+    from .inferway_comfy.model_discovery import (
+        SELECTOR_IMAGE,
+        SELECTOR_WRITING,
+    )
+
+    if selector in (None, ""):
+        return _static_model_options()
+    if selector == SELECTOR_IMAGE:
+        from .inferway_comfy.credentials import image_model_choices
+
+        try:
+            return [
+                model
+                for model in image_model_choices()
+                if isinstance(model, str) and model
+            ]
+        except Exception as exc:  # noqa: BLE001
+            _logger.warning(
+                "Inferway static image options unavailable: %s", type(exc).__name__
+            )
+            return []
+    if selector == SELECTOR_WRITING:
+        return _static_writing_options()
+    return []
+
+
+def _list_selector(request: Any) -> str | None:
+    """The ``?list=`` selector of a discovery request, if any."""
+    query = getattr(request, "query", None)
+    if query is None:
+        return None
+    try:
+        value = query.get("list")
+    except Exception:  # noqa: BLE001 - an odd query object means "no selector"
+        return None
+    return value if isinstance(value, str) and value else None
+
+
 async def comfy_entrypoint() -> Any:
     from aiohttp import web
     from comfy_api.latest import ComfyAPI_latest, ComfyExtension, io
@@ -44,8 +97,12 @@ async def comfy_entrypoint() -> Any:
         InferwayH3Generate,
         InferwayH3GenerateV2,
         InferwayH3Resume,
+        InferwayVideoGenerate,
     )
+    from .inferway_comfy.nodes_concat import InferwayVideoConcat
     from .inferway_comfy.nodes_extra import InferwayH3History, InferwayPromptExpand
+    from .inferway_comfy.nodes_media import InferwayImageGenerate
+    from .inferway_comfy.nodes_storyboard import InferwayStoryboard
     from .inferway_comfy.runtime import clear_prompt_fingerprints, get_registry
 
     class InferwayCacheProvider(CacheProvider):
@@ -106,27 +163,35 @@ async def comfy_entrypoint() -> Any:
                 return
 
         from .inferway_comfy.client import create_client
-        from .inferway_comfy.contracts import read_models
-        from .inferway_comfy.credentials import ClientError, load_settings
-
-        # A missing or broken key must not leave the model dropdown empty.
-        static_models = _static_model_options()
+        from .inferway_comfy.credentials import (
+            ClientError,
+            load_settings,
+            settings_provider,
+        )
+        from .inferway_comfy.local_routes import REASON_HOSTED
+        from .inferway_comfy.model_discovery import choice_list
 
         @routes.get(route_path)
         async def handle_get_models(request: web.Request) -> web.Response:
+            # A provider installed after this route was registered closes it:
+            # machine-local model discovery is a local-mode facility only.
+            if settings_provider() is not None:
+                return web.json_response({"error": REASON_HOSTED}, status=403)
+            # One route serves the video, image, aspect-ratio and writing
+            # combos; ?list= picks the answer.
+            selector = _list_selector(request)
             try:
                 settings = load_settings(os.environ)
             except (ClientError, Exception):  # noqa: BLE001
-                return web.json_response(static_models)
+                # A missing or broken key must not leave the dropdown empty.
+                return web.json_response(_static_choices(selector))
 
             client = create_client(settings)
             try:
                 payload = await client.models()
-                caps = read_models(payload)
-                model_ids = [c.model for c in caps]
-                return web.json_response(model_ids)
+                return web.json_response(choice_list(payload, selector))
             except (ClientError, Exception):  # noqa: BLE001
-                return web.json_response(static_models)
+                return web.json_response(_static_choices(selector))
             finally:
                 await client._http.aclose()
 
@@ -137,6 +202,14 @@ async def comfy_entrypoint() -> Any:
             # Register uniquely named no-op cache provider for prompt lifecycle
             provider = InferwayCacheProvider()
             await ComfyAPI_latest.Caching().register_provider(provider)
+
+            # Hosted mode registers neither local route family: no machine-local
+            # model discovery (it would read INFERWAY_API_KEY) and no
+            # /inferway/* credential routes (there is no credential store).
+            from .inferway_comfy.credentials import settings_provider
+
+            if settings_provider() is not None:
+                return
 
             # Register local authenticated route for remote model discovery
             register_model_discovery_route()
@@ -154,6 +227,10 @@ async def comfy_entrypoint() -> Any:
                 InferwayH3Cancel,
                 InferwayH3History,
                 InferwayPromptExpand,
+                InferwayStoryboard,
+                InferwayVideoGenerate,
+                InferwayImageGenerate,
+                InferwayVideoConcat,
             ]
 
     return InferwayExtension()

@@ -38,7 +38,7 @@
       "properties": {
         "Node name for S&R": "InferwayH3History",
         "cnr_id": "inferway-comfy",
-        "ver": "0.1.6"
+        "ver": "0.1.7"
       },
       "widgets_values": [
         "default",
@@ -95,7 +95,7 @@
       "properties": {
         "Node name for S&R": "InferwayH3Resume",
         "cnr_id": "inferway-comfy",
-        "ver": "0.1.6"
+        "ver": "0.1.7"
       },
       "widgets_values": [
         "YOUR_INTERACTION_ID",

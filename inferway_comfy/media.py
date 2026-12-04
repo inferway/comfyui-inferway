@@ -12,7 +12,7 @@ import stat
 import urllib.parse
 import uuid
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 import httpx
 
@@ -116,6 +116,36 @@ def _validate_origin(origin: str, development_mode: bool) -> urllib.parse.SplitR
         raise ContractError("invalid_origin")
 
     return parsed
+
+
+async def upload_studio_input(
+    client: Any,
+    *,
+    run_id: str,
+    node_id: str,
+    field: str,
+    list_index: int,
+    content: bytes,
+    content_type: str,
+    grant: str,
+    deadline_at: Any = None,
+) -> str:
+    """Upload one image input through the internal route; returns its ref.
+
+    Hosted mode only: the gateway mints the interaction ticket, verifies the
+    bytes and binds the ref to this run/node/field in one round trip, so the
+    runner never handles a ticket URL.
+    """
+    return await client.studio_media_upload(
+        run_id=run_id,
+        node_id=node_id,
+        field=field,
+        list_index=list_index,
+        content=content,
+        content_type=content_type,
+        grant=grant,
+        deadline_at=deadline_at,
+    )
 
 
 async def upload_image(

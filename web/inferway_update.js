@@ -9,7 +9,7 @@
 import { app } from "../../scripts/app.js";
 
 // Kept equal to pyproject.toml; tests/check_ux.py pins it.
-const PLUGIN_VERSION = "0.1.6";
+const PLUGIN_VERSION = "0.1.7";
 const LATEST_URL =
   "https://raw.githubusercontent.com/inferway/comfyui-inferway/main/pyproject.toml";
 const SETTING_ID = "Inferway.UpdateCheck";

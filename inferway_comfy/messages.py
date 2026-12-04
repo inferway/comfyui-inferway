@@ -195,6 +195,12 @@ _MESSAGES: dict[str, tuple[str, str]] = {
     ),
     # Money
     "payment_required": (_BALANCE_ZH, _BALANCE_EN),
+    "insufficient_balance": (_BALANCE_ZH, _BALANCE_EN),
+    # Authorisation
+    "permission_denied": (
+        "这个 key 没有权限执行这个操作",
+        "This key is not allowed to perform that action",
+    ),
     # Wait and interruption
     "wait_timeout": (
         "等待超时，本地停止等待",
@@ -420,6 +426,18 @@ _MESSAGES: dict[str, tuple[str, str]] = {
         "服务端返回的数据不符合预期",
         "The server returned unexpected data",
     ),
+    "run_deadline_exceeded": (
+        "运行已超时",
+        "Run deadline exceeded",
+    ),
+    "invalid_deadline": (
+        "截止时间格式不合法",
+        "Invalid deadline format",
+    ),
+    "max_replays_exceeded": (
+        "连接尝试次数已达上限",
+        "Maximum connection attempts exceeded",
+    ),
     "unknown_state": (
         "服务端返回了未知的任务状态",
         "The server reported an unknown task state",
@@ -451,6 +469,56 @@ _MESSAGES: dict[str, tuple[str, str]] = {
     "empty_completion": (
         "提示词扩写没有返回内容，这次没有生成视频。可以再运行一次，或者直接手写提示词",
         "Prompt expansion returned nothing, so no video was ordered. Run it again or write the prompt yourself",
+    ),
+    "attempt_result_unknown": (
+        ("这一步的结果没有确认，请先在结果里查看，再决定是否重新运行"),
+        (
+            "The outcome of this step was not confirmed. Check the results "
+            "first, then decide whether to run it again"
+        ),
+    ),
+    "writing_model_unavailable": (
+        "写作模型暂时不可用，请在「高级」里换一个写作模型再运行；这次没有生成视频",
+        "The writing model is temporarily unavailable. Choose another writing model under Advanced and run again; no video was ordered",
+    ),
+    "storyboard_invalid_output": (
+        (
+            "分镜结果不是合规的镜头列表，这次没有生成视频。可以再运行一次，"
+            "或者改用「提示词扩写」节点"
+        ),
+        (
+            "The storyboard answer was not a valid shot list, so no video was "
+            "ordered. Run it again or use the prompt-expand node instead"
+        ),
+    ),
+    "invalid_shot_count": (
+        "镜头数量只能选 2 到 8",
+        "Shot count must be between 2 and 8",
+    ),
+    "invalid_character": (
+        "人物描述不是有效的文字",
+        "The character description is not valid text",
+    ),
+    "writing_model_not_selected": (
+        (
+            "还没有选择写作模型。在节点的模型下拉里选一个，"
+            "或配置写作模型目录（INFERWAY_WRITING_MODEL_CATALOG）再运行"
+        ),
+        (
+            "No writing model is selected. Pick one in the node's model dropdown, "
+            "or configure the writing-model catalog (INFERWAY_WRITING_MODEL_CATALOG) "
+            "and run again"
+        ),
+    ),
+    "writing_model_catalog_invalid": (
+        (
+            "写作模型目录读不到或格式不对：需要一个 JSON 文件，"
+            "里面有 models 列表和一个属于该列表的 default"
+        ),
+        (
+            "The writing-model catalog is unreadable or malformed: it must be a "
+            "JSON file with a models list and a default that is one of its ids"
+        ),
     ),
     "create_ambiguous": (
         (

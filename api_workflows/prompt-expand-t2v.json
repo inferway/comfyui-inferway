@@ -4,7 +4,8 @@
     "inputs": {
       "profile": "default",
       "idea": "A lone lighthouse keeper bars the door as the storm rolls in",
-      "language": "auto"
+      "language": "auto",
+      "model": ""
     }
   },
   "2": {

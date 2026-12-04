@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from .client import KNOWN_STATES, InferwayClient
-from .credentials import ClientError
+from .contracts import ContractError
+from .credentials import ClientError, settings_provider
 
 _logger = logging.getLogger(__name__)
 
@@ -30,6 +31,25 @@ WAIT_TIMEOUT_MAX_SECONDS = 7200
 # A status callback must never be able to break polling: orders keep running
 # and keep billing whether or not the UI is listening.
 StatusCallback = Callable[[dict], None]
+
+
+#: Hosted (Studio) video polls use the same cadence as ``wait_for_terminal``:
+#: 2 s, then 2 s longer each time, at most 10 s. The gateway throttles every run
+#: to ``app.studio_internal_api.ThrottleConfig`` (120 node calls per 60 s) and a
+#: run may render up to 4 videos at once. A fixed 0.5 s poll spent that budget in
+#: about 50 s with two videos; the 429 failed the node while both videos were
+#: still rendering and were later billed (2026-11-14 Studio smoke S2, run
+#: srn_53ab0e4a..., T-2718). ``check_execution`` pins the arithmetic.
+HOSTED_VIDEO_POLL_INITIAL_SECONDS = 2.0
+HOSTED_VIDEO_POLL_STEP_SECONDS = 2.0
+HOSTED_VIDEO_POLL_MAX_SECONDS = 10.0
+
+
+def next_hosted_poll_delay(previous: float | None) -> float:
+    """The wait before the next hosted ``video_get``; ``None`` starts the schedule."""
+    if previous is None:
+        return HOSTED_VIDEO_POLL_INITIAL_SECONDS
+    return min(HOSTED_VIDEO_POLL_MAX_SECONDS, previous + HOSTED_VIDEO_POLL_STEP_SECONDS)
 
 
 def is_valid_wait_timeout(value: Any) -> bool:
@@ -49,6 +69,33 @@ def resolve_wait_timeout(value: int) -> int:
     return AUTO_WAIT_MAX_SECONDS if value == AUTO_WAIT_TIMEOUT else value
 
 
+STUDIO_MAX_ATTEMPTS_PER_NODE = 5
+MAX_REPLAY_TRIES = 6
+
+_node_attempts: dict[tuple[str, int], int] = {}
+
+
+def get_node_attempt(node_id: str, list_index: int = 0) -> int:
+    """Get the current attempt number for (node_id, list_index), starting at 1."""
+    return _node_attempts.get((str(node_id), int(list_index)), 1)
+
+
+def next_node_attempt(node_id: str, list_index: int = 0) -> int:
+    """Increment and return the next attempt number for (node_id, list_index)."""
+    key = (str(node_id), int(list_index))
+    current = _node_attempts.get(key, 1)
+    nxt = current + 1
+    if nxt > STUDIO_MAX_ATTEMPTS_PER_NODE:
+        raise ContractError("max_replays_exceeded")
+    _node_attempts[key] = nxt
+    return nxt
+
+
+def reset_node_attempts() -> None:
+    """Reset node attempt counts (for test cleanup)."""
+    _node_attempts.clear()
+
+
 @dataclass(frozen=True)
 class ExecutionSlot:
     """Execution identity slot binding workflow and environment context."""
@@ -59,6 +106,7 @@ class ExecutionSlot:
     node_id: str
     list_index: int | None = None
     contract_version: str = "v1"
+    attempt: int | None = None
 
 
 def generate_idempotency_key(slot: ExecutionSlot) -> str:
@@ -81,6 +129,25 @@ def generate_idempotency_key(slot: ExecutionSlot) -> str:
     return f"ik_{slot.contract_version}_{digest}"
 
 
+def resolve_idempotency_key(slot: ExecutionSlot) -> str:
+    """Provider key while a hosted settings provider is installed, local else.
+
+    A hosted run's key must survive worker restarts and re-queues, so it comes
+    from the provider (bound to run/node/attempt) instead of the prompt id the
+    local generator hashes. The provider's value is held to the exact shape the
+    client enforces before it ever reaches a header.
+    """
+    provider = settings_provider()
+    if provider is None:
+        return generate_idempotency_key(slot)
+    key = provider.idempotency_key(slot)
+    if not isinstance(key, str) or not (1 <= len(key) <= 191):
+        raise ClientError("invalid_idempotency_key")
+    if not all(32 <= ord(c) <= 126 for c in key):
+        raise ClientError("invalid_idempotency_key")
+    return key
+
+
 class ExecutionConflict(Exception):
     """Raised when an execution slot is bound to differing content or intents."""
 
@@ -98,7 +165,7 @@ class ExecutionRecord:
 
     def __init__(self, slot: ExecutionSlot) -> None:
         self.slot = slot
-        self._key = generate_idempotency_key(slot)
+        self._key = resolve_idempotency_key(slot)
         self._fingerprint: str | None = None
         self._body: dict | None = None
         self._uploaded_ids: dict[str, str] = {}

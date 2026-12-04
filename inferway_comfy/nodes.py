@@ -7,7 +7,10 @@ from typing import Any
 import torch
 from comfy_api.latest import io
 
-from .credential_store import profile_choices
+from .contracts import MAX_REF_IMAGE_SLOTS
+from .credentials import profile_choices, video_model_choices
+from .model_discovery import ROUTE_VIDEO
+from .remote_combo import remote_combo_options
 from .runtime import execute_cancel, execute_generate, execute_resume
 
 
@@ -307,6 +310,126 @@ class InferwayH3GenerateV2(io.ComfyNode):
             wait_timeout_seconds=wait_timeout_seconds,
             node_id=_node_id(cls),
             # V2 never shipped with 1-59 s waits, so the strict rule stands.
+            legacy=False,
+            **kwargs,
+        )
+        return io.NodeOutput(video, interaction_id, status)
+
+
+class InferwayVideoGenerate(io.ComfyNode):
+    """Generate video from any published direct video model in the catalog."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="InferwayVideoGenerate",
+            display_name="Inferway Video Generate",
+            category="Inferway",
+            description="Generate video from the published video catalog",
+            inputs=[
+                io.Combo.Input(
+                    "model",
+                    options=video_model_choices(),
+                    default="",
+                    # Local mode (an external customer's own ComfyUI) has no
+                    # Studio editor to project the catalog, so the combo fetches
+                    # the customer's own /v1/models answer. Hosted Studio runs
+                    # keep a plain combo: a remote one would add the
+                    # auto-refresh toggle and the refresh button, and the
+                    # gateway's slot table expects one widget. Hosted options
+                    # stay the models the run's graph uses (see
+                    # credentials.video_model_choices).
+                    **remote_combo_options(ROUTE_VIDEO),
+                    tooltip="Model identifier",
+                ),
+                io.String.Input(
+                    "prompt",
+                    multiline=True,
+                    default="",
+                    tooltip="Generation prompt text",
+                ),
+                io.Int.Input(
+                    "duration_seconds",
+                    default=5,
+                    min=1,
+                    max=30,
+                    tooltip=(
+                        "Video length in seconds. The published catalog for the "
+                        "chosen model decides which values are accepted."
+                    ),
+                ),
+                io.Combo.Input(
+                    "aspect_ratio",
+                    options=["16:9", "9:16"],
+                    default="16:9",
+                    tooltip="Frame aspect ratio",
+                ),
+                io.Image.Input(
+                    "first_frame", optional=True, tooltip="First frame image"
+                ),
+                io.Image.Input("last_frame", optional=True, tooltip="Last frame image"),
+                io.Image.Input(
+                    "ref_image_1", optional=True, tooltip="Reference image 1"
+                ),
+                io.Image.Input(
+                    "ref_image_2", optional=True, tooltip="Reference image 2"
+                ),
+                io.Image.Input(
+                    "ref_image_3", optional=True, tooltip="Reference image 3"
+                ),
+                io.Image.Input(
+                    "ref_image_4", optional=True, tooltip="Reference image 4"
+                ),
+                io.Image.Input(
+                    "ref_image_5", optional=True, tooltip="Reference image 5"
+                ),
+                io.Image.Input(
+                    "ref_image_6", optional=True, tooltip="Reference image 6"
+                ),
+                io.Image.Input(
+                    "ref_image_7", optional=True, tooltip="Reference image 7"
+                ),
+                io.Image.Input(
+                    "ref_image_8", optional=True, tooltip="Reference image 8"
+                ),
+                io.Image.Input(
+                    "ref_image_9", optional=True, tooltip="Reference image 9"
+                ),
+                *(
+                    io.Image.Input(
+                        f"ref_image_{index}",
+                        optional=True,
+                        tooltip=f"Reference image {index}",
+                    )
+                    for index in range(10, MAX_REF_IMAGE_SLOTS + 1)
+                ),
+            ],
+            outputs=[
+                io.Video.Output("video", tooltip="Generated video stream"),
+                io.String.Output("interaction_id", tooltip="Inferway interaction ID"),
+                io.String.Output("status", tooltip="Safe status text"),
+            ],
+            is_output_node=True,
+        )
+
+    @classmethod
+    def fingerprint_inputs(cls, **kwargs: Any) -> Any:
+        return float("nan")
+
+    @classmethod
+    async def execute(
+        cls,
+        model: str = "",
+        prompt: str = "",
+        duration_seconds: int = 5,
+        aspect_ratio: str = "16:9",
+        **kwargs: Any,
+    ) -> io.NodeOutput:
+        video, interaction_id, status = await execute_generate(
+            model=model,
+            prompt=prompt,
+            duration_seconds=duration_seconds,
+            aspect_ratio=aspect_ratio,
             legacy=False,
             **kwargs,
         )

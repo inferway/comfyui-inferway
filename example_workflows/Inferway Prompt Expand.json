@@ -30,12 +30,13 @@
       "properties": {
         "Node name for S&R": "InferwayPromptExpand",
         "cnr_id": "inferway-comfy",
-        "ver": "0.1.6"
+        "ver": "0.1.7"
       },
       "widgets_values": [
         "default",
         "A lone lighthouse keeper bars the door as the storm rolls in",
-        "auto"
+        "auto",
+        ""
       ]
     },
     {
@@ -112,7 +113,7 @@
       "properties": {
         "Node name for S&R": "InferwayH3GenerateV2",
         "cnr_id": "inferway-comfy",
-        "ver": "0.1.6"
+        "ver": "0.1.7"
       },
       "widgets_values": [
         "inferway/minimax-h3-768p",

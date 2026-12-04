@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import datetime
 import json
 import math
+import random
+import time
 import urllib.parse
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
@@ -13,6 +18,7 @@ import httpx
 
 from .credentials import (
     DEFAULT_API_ORIGIN,
+    HOSTED_ALLOWED_HOSTS,
     LOOPBACK_HOSTS,
     ClientError,
     ClientSettings,
@@ -115,6 +121,74 @@ def _derive_delivered_cancel(payload: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+#: Budget for one internal Studio node call (``studio_request_with_replay``).
+#: The gateway answers ``expand`` synchronously: it runs the whole
+#: non-streaming chat completion inside the request, bounded by
+#: ``app.inference_runtime.INFERENCE_TIMEOUT_VECTOR`` (connect + write +
+#: non-stream read = 335 s). A 10 s cap used to drop every expand slower than
+#: that; the same-number replay then hit the attempt still in flight and the
+#: gateway answered 409 ``attempt_in_flight`` (a text send is never driven
+#: twice). The relay and the private edge listener both allow 400 s, so the
+#: read budget sits between the gateway's own bound and theirs;
+#: ``test_hosted_main`` pins both sides. The connect budget stays short: a
+#: refused or unreachable listener is the replayable case (spec section 5.3).
+#: A same-number replay that still meets the other call in flight now waits
+#: for it (``HOSTED_IN_FLIGHT_*`` below, T-2910) instead of failing the node.
+HOSTED_NODE_CONNECT_TIMEOUT_SECONDS = 10.0
+HOSTED_NODE_READ_TIMEOUT_SECONDS = 360.0
+
+#: T-2910: ``expand`` and ``storyboard`` answer 409 ``attempt_in_flight`` while
+#: another call (a lost response's replay, or a second runner) is still sending
+#: the SAME attempt; a text send is never driven twice, and that other call's
+#: answer is stored on the attempt. The node waits and replays the same attempt
+#: number with the same body, so the gateway's replay rule hands it the stored
+#: result (or the attempt's closed or unknown code) once the other call ends.
+#: Waits are 2, 4, 8, 15, 15 ... s with the transport's +-20 % jitter, and the
+#: waits in all stay within ``HOSTED_NODE_READ_TIMEOUT_SECONDS``: one text call
+#: lasts at most 335 s on the gateway, so by then the other call has answered or
+#: the supervisor's sweep has made the attempt terminal or unknown. A wait never
+#: crosses ``deadline_at``. Every other 409 is final at once. ``video_create``,
+#: image and concat keep their own handling and do not wait here.
+HOSTED_IN_FLIGHT_ERROR_TYPE = "attempt_in_flight"
+HOSTED_IN_FLIGHT_WAIT_BASE_SECONDS = 2.0
+HOSTED_IN_FLIGHT_WAIT_MAX_SECONDS = 15.0
+HOSTED_IN_FLIGHT_WAIT_BUDGET_SECONDS = HOSTED_NODE_READ_TIMEOUT_SECONDS
+
+#: The gateway's per-run node-call throttle (``app.studio_internal_api``
+#: ``_authenticate``) answers 429 ``rate_limit_exceeded`` before it reads the
+#: body or touches an attempt, so replaying the same attempt number cannot place
+#: a second order. The window is 60 s, so the replay waits long enough to reach
+#: the next window (5, 10, 20, 30, 30 s) instead of the 1 s transport backoff,
+#: which would spend all six tries inside the window that refused them. Any other
+#: 429 code (an attempt or in-flight ceiling) is a real refusal and stays final.
+HOSTED_THROTTLE_ERROR_TYPE = "rate_limit_exceeded"
+HOSTED_THROTTLE_BACKOFF_BASE_SECONDS = 5.0
+HOSTED_THROTTLE_BACKOFF_MAX_SECONDS = 30.0
+
+
+def _error_type(resp: Any) -> str | None:
+    """The ``error.type`` of a gateway error body, or ``None``."""
+    try:
+        body = resp.json()
+    except Exception:  # noqa: BLE001 - an unreadable body has no type
+        return None
+    err = body.get("error") if isinstance(body, dict) else None
+    if isinstance(err, dict) and isinstance(err.get("type"), str):
+        return err["type"]
+    return None
+
+
+def _retry_after_seconds(resp: Any) -> float | None:
+    raw = resp.headers.get("Retry-After") if resp.headers is not None else None
+    try:
+        value = float(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+    if value is None or not math.isfinite(value) or value <= 0:
+        return None
+    return min(value, HOSTED_THROTTLE_BACKOFF_MAX_SECONDS)
+
+
 class InferwayClient:
     """Injectable client for Inferway models and interactions API."""
 
@@ -131,6 +205,10 @@ class InferwayClient:
         # Set by chat_completion so a caller can notice a truncated answer
         # while the method keeps returning the plain completion text.
         self.last_chat_finish_reason: str | None = None
+        # Set by images_generate so callers can inspect 202 status/header id
+        # while the method keeps returning the JSON dict payload.
+        self.last_image_status_code: int | None = None
+        self.last_image_interaction_id: str | None = None
 
         if base_origin is not None:
             # base_origin string must not authorize external arbitrary origin
@@ -152,7 +230,12 @@ class InferwayClient:
                 if not dev_mode:
                     raise ClientError("unauthorized_origin")
                 hostname = parsed.hostname
-                if not hostname or hostname not in LOOPBACK_HOSTS:
+                is_hosted = (
+                    settings is not None
+                    and getattr(settings, "profile", "") == "hosted"
+                )
+                allowed_hosts = HOSTED_ALLOWED_HOSTS if is_hosted else LOOPBACK_HOSTS
+                if not hostname or hostname not in allowed_hosts:
                     raise ClientError("unauthorized_origin")
 
     def _verify_origin(self) -> None:
@@ -189,7 +272,12 @@ class InferwayClient:
             if not dev_mode:
                 raise ClientError("unauthorized_origin")
             hostname = parsed.hostname
-            if not hostname or hostname not in LOOPBACK_HOSTS:
+            is_hosted = (
+                self._settings is not None
+                and getattr(self._settings, "profile", "") == "hosted"
+            )
+            allowed_hosts = HOSTED_ALLOWED_HOSTS if is_hosted else LOOPBACK_HOSTS
+            if not hostname or hostname not in allowed_hosts:
                 raise ClientError("unauthorized_origin")
 
     async def _send_request(
@@ -321,6 +409,16 @@ class InferwayClient:
         )
         return self._handle_response(resp)
 
+    @staticmethod
+    def _validate_idempotency_key(idempotency_key: Any) -> str:
+        if not isinstance(idempotency_key, str):
+            raise ClientError("invalid_idempotency_key")
+        if not (1 <= len(idempotency_key) <= 191):
+            raise ClientError("invalid_idempotency_key")
+        if not all(32 <= ord(c) <= 126 for c in idempotency_key):
+            raise ClientError("invalid_idempotency_key")
+        return idempotency_key
+
     async def create(
         self,
         body: dict,
@@ -333,14 +431,7 @@ class InferwayClient:
         Freezes serialized request bytes before transmission. Retries at most
         three attempts total for transport/5xx ambiguity. 4xx is never retried.
         """
-        if not isinstance(idempotency_key, str):
-            raise ClientError("invalid_idempotency_key")
-
-        if not (1 <= len(idempotency_key) <= 191):
-            raise ClientError("invalid_idempotency_key")
-
-        if not all(32 <= ord(c) <= 126 for c in idempotency_key):
-            raise ClientError("invalid_idempotency_key")
+        self._validate_idempotency_key(idempotency_key)
 
         if not isinstance(body, dict):
             raise ClientError("invalid_body")
@@ -617,6 +708,769 @@ class InferwayClient:
         if not text:
             raise ClientError("empty_completion")
         return text
+
+    def _normalize_deadline(self, deadline_at: Any) -> float | None:
+        if deadline_at is None:
+            return None
+        if isinstance(deadline_at, bool):
+            raise ClientError("invalid_deadline")
+        if isinstance(deadline_at, (int, float)):
+            if not math.isfinite(deadline_at):
+                raise ClientError("invalid_deadline")
+            return float(deadline_at)
+        if isinstance(deadline_at, str):
+            deadline_str = deadline_at.strip()
+            if not deadline_str:
+                raise ClientError("invalid_deadline")
+            try:
+                val = float(deadline_str)
+                if not math.isfinite(val):
+                    raise ClientError("invalid_deadline")
+                return val
+            except ValueError:
+                try:
+                    dt = datetime.datetime.fromisoformat(
+                        deadline_str.replace("Z", "+00:00")
+                    )
+                    return dt.timestamp()
+                except (ValueError, TypeError):
+                    raise ClientError("invalid_deadline") from None
+        raise ClientError("invalid_deadline")
+
+    async def studio_request_with_replay(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any],
+        grant: str,
+        deadline_at: Any = None,
+        *,
+        backoff_base: float = 0.05,
+    ) -> dict[str, Any]:
+        """Execute request to internal node route with same-attempt-number replay.
+
+        Spec §5.3: a lost response and a connection refused during a short listener
+        gap are replayed with the SAME attempt number, at most 6 tries, with backoff,
+        never past deadline_at (a deadline already passed => no try at all).
+        """
+        deadline_ts = self._normalize_deadline(deadline_at)
+
+        url = urllib.parse.urljoin(
+            self._settings.api_origin.rstrip("/") + "/", path.lstrip("/")
+        )
+        headers = {
+            "Authorization": f"Bearer {grant}",
+            "Content-Type": "application/json",
+        }
+
+        # Spec §5.3: a deadline already passed => no try at all
+        if deadline_ts is not None and time.time() >= deadline_ts:
+            raise ClientError("run_deadline_exceeded")
+
+        for try_idx in range(1, 7):
+            if deadline_ts is not None and time.time() >= deadline_ts:
+                raise ClientError("run_deadline_exceeded")
+
+            connect_s = HOSTED_NODE_CONNECT_TIMEOUT_SECONDS
+            read_s = HOSTED_NODE_READ_TIMEOUT_SECONDS
+            if deadline_ts is not None:
+                remaining = deadline_ts - time.time()
+                if remaining <= 0:
+                    raise ClientError("run_deadline_exceeded")
+                connect_s = min(connect_s, max(0.001, remaining))
+                read_s = min(read_s, max(0.001, remaining))
+            req_timeout = httpx.Timeout(read_s, connect=connect_s)
+
+            retryable = False
+            throttle_wait: float | None = None
+            try:
+                resp = await self._http.request(
+                    method,
+                    url,
+                    json=payload,
+                    headers=headers,
+                    timeout=req_timeout,
+                )
+                if 200 <= resp.status_code < 300:
+                    try:
+                        return resp.json()
+                    except Exception as exc:
+                        raise ClientError("invalid_response_shape") from exc
+
+                if (
+                    resp.status_code == 429
+                    and _error_type(resp) == HOSTED_THROTTLE_ERROR_TYPE
+                ):
+                    if try_idx == 6:
+                        raise ClientError(
+                            HOSTED_THROTTLE_ERROR_TYPE, status_code=resp.status_code
+                        )
+                    retryable = True
+                    throttle_wait = _retry_after_seconds(resp)
+                    if throttle_wait is None:
+                        throttle_wait = min(
+                            HOSTED_THROTTLE_BACKOFF_BASE_SECONDS * (2 ** (try_idx - 1)),
+                            HOSTED_THROTTLE_BACKOFF_MAX_SECONDS,
+                        )
+                elif resp.status_code in (502, 503, 504):
+                    retryable = True
+                    if try_idx == 6:
+                        err_code = f"http_{resp.status_code}"
+                        with contextlib.suppress(Exception):
+                            err_data = resp.json().get("error", {})
+                            if isinstance(err_data, dict) and "type" in err_data:
+                                err_code = err_data["type"]
+                        raise ClientError(err_code, status_code=resp.status_code)
+                else:
+                    err_code = f"http_{resp.status_code}"
+                    with contextlib.suppress(Exception):
+                        err_data = resp.json().get("error", {})
+                        if isinstance(err_data, dict) and "type" in err_data:
+                            err_code = err_data["type"]
+                    raise ClientError(err_code, status_code=resp.status_code)
+
+            except (
+                httpx.ConnectError,
+                httpx.ConnectTimeout,
+                httpx.ReadTimeout,
+                httpx.WriteTimeout,
+                httpx.PoolTimeout,
+                httpx.RemoteProtocolError,
+                httpx.NetworkError,
+                httpx.TimeoutException,
+            ) as exc:
+                if deadline_ts is not None and time.time() >= deadline_ts:
+                    raise ClientError("run_deadline_exceeded") from exc
+                retryable = True
+                if try_idx == 6:
+                    raise ClientError("network_error") from exc
+
+            if retryable:
+                jitter = random.uniform(0.8, 1.2)
+                if throttle_wait is not None:
+                    backoff = throttle_wait * jitter
+                else:
+                    backoff = min(backoff_base * (2 ** (try_idx - 1)) * jitter, 1.0)
+                if deadline_ts is not None and time.time() + backoff >= deadline_ts:
+                    raise ClientError("run_deadline_exceeded")
+                await asyncio.sleep(backoff)
+
+        raise ClientError("max_replays_exceeded")
+
+    async def _studio_text_request_waiting_in_flight(
+        self,
+        path: str,
+        body: dict[str, Any],
+        grant: str,
+        deadline_at: Any,
+        *,
+        backoff_base: float,
+        in_flight_wait_base: float,
+    ) -> dict[str, Any]:
+        """``studio_request_with_replay`` for a text node, waiting out
+        ``attempt_in_flight`` (T-2910).
+
+        Another call is still sending this SAME attempt; its answer is stored
+        on the attempt. Wait, then replay the same attempt number with the
+        same body until the gateway answers anything else. The waits double
+        from ``in_flight_wait_base`` up to ``HOSTED_IN_FLIGHT_WAIT_MAX_SECONDS``
+        with the transport's jitter; when the next wait would take the waits in
+        all past ``HOSTED_IN_FLIGHT_WAIT_BUDGET_SECONDS`` the last
+        ``attempt_in_flight`` error is raised unchanged, and a wait that would
+        cross ``deadline_at`` ends the node with ``run_deadline_exceeded``.
+        Every other error is raised at once.
+        """
+        if not (math.isfinite(in_flight_wait_base) and in_flight_wait_base > 0):
+            raise ValueError("in_flight_wait_base must be a positive number")
+        deadline_ts = self._normalize_deadline(deadline_at)
+        waited = 0.0
+        wait_idx = 0
+        while True:
+            try:
+                return await self.studio_request_with_replay(
+                    "POST", path, body, grant, deadline_at, backoff_base=backoff_base
+                )
+            except ClientError as exc:
+                if exc.code != HOSTED_IN_FLIGHT_ERROR_TYPE:
+                    raise
+                delay = min(
+                    in_flight_wait_base * (2 ** min(wait_idx, 16)),
+                    HOSTED_IN_FLIGHT_WAIT_MAX_SECONDS,
+                ) * random.uniform(0.8, 1.2)
+                if waited + delay > HOSTED_IN_FLIGHT_WAIT_BUDGET_SECONDS:
+                    raise
+                if deadline_ts is not None and time.time() + delay >= deadline_ts:
+                    raise ClientError("run_deadline_exceeded") from exc
+            await asyncio.sleep(delay)
+            waited += delay
+            wait_idx += 1
+
+    async def studio_expand(
+        self,
+        run_id: str,
+        node_id: str,
+        list_index: int = 0,
+        attempt: int | None = None,
+        messages: list[dict[str, Any]] | None = None,
+        grant: str = "",
+        deadline_at: Any = None,
+        *,
+        backoff_base: float = 0.05,
+        in_flight_wait_base: float = HOSTED_IN_FLIGHT_WAIT_BASE_SECONDS,
+    ) -> str:
+        from .execution import get_node_attempt
+
+        cur_attempt = (
+            attempt if attempt is not None else get_node_attempt(node_id, list_index)
+        )
+        path = f"/v1/studio/internal/runs/{run_id}/nodes/{node_id}/expand"
+        body = {
+            "list_index": list_index,
+            "attempt": cur_attempt,
+            "messages": messages or [],
+        }
+        # A writing completion is billed per call and the gateway already spent
+        # its one bounded retry inside this attempt. Opening a new attempt here
+        # would bill the same failure again up to the attempt ceiling; the
+        # server's closed code becomes this node's error unchanged. Only the
+        # transport layer above replays (lost response or timeout), always with
+        # this same attempt number and the server's idempotency; an
+        # ``attempt_in_flight`` answer is waited out the same way (T-2910).
+        data = await self._studio_text_request_waiting_in_flight(
+            path,
+            body,
+            grant,
+            deadline_at,
+            backoff_base=backoff_base,
+            in_flight_wait_base=in_flight_wait_base,
+        )
+        att = data.get("attempt", {})
+        if att.get("state") == "failed" and "output" not in data:
+            raise ClientError(att.get("error_code") or "attempt_failed")
+        output = data.get("output", {})
+        text = output.get("text")
+        if not isinstance(text, str):
+            raise ClientError("empty_completion")
+        return text
+
+    async def studio_storyboard(
+        self,
+        run_id: str,
+        node_id: str,
+        list_index: int = 0,
+        attempt: int | None = None,
+        idea: str = "",
+        shot_count: int = 4,
+        character: str = "",
+        language: str = "auto",
+        grant: str = "",
+        deadline_at: Any = None,
+        *,
+        backoff_base: float = 0.05,
+        in_flight_wait_base: float = HOSTED_IN_FLIGHT_WAIT_BASE_SECONDS,
+    ) -> list[str]:
+        """Drive the gateway's storyboard split; return the shot strings.
+
+        The gateway owns the prompt template, the one retry and the validation;
+        the node only carries the user's inputs. A failed attempt surfaces its
+        closed error code (``storyboard_invalid_output`` included).
+        """
+        from .execution import get_node_attempt
+
+        cur_attempt = (
+            attempt if attempt is not None else get_node_attempt(node_id, list_index)
+        )
+        path = f"/v1/studio/internal/runs/{run_id}/nodes/{node_id}/storyboard"
+        body = {
+            "list_index": list_index,
+            "attempt": cur_attempt,
+            "idea": idea,
+            "shot_count": shot_count,
+            "character": character,
+            "language": language,
+        }
+        # The gateway already retried once inside this attempt and billed each
+        # real completion call. Opening a new attempt would pay again for the
+        # same invalid answer, so the server's closed code becomes this node's
+        # error unchanged; only the transport replays a lost response, always
+        # with this same attempt number, and an ``attempt_in_flight`` answer is
+        # waited out the same way (T-2910).
+        data = await self._studio_text_request_waiting_in_flight(
+            path,
+            body,
+            grant,
+            deadline_at,
+            backoff_base=backoff_base,
+            in_flight_wait_base=in_flight_wait_base,
+        )
+        att = data.get("attempt", {})
+        if att.get("state") == "failed" and "output" not in data:
+            raise ClientError(att.get("error_code") or "attempt_failed")
+        shots = (data.get("output") or {}).get("shots")
+        if (
+            not isinstance(shots, list)
+            or not shots
+            or any(not isinstance(shot, str) or not shot for shot in shots)
+        ):
+            raise ClientError("empty_completion")
+        return shots
+
+    async def _studio_closed_attempt_result(
+        self,
+        *,
+        is_video: bool,
+        run_id: str,
+        node_id: str,
+        list_index: int,
+        attempt: int,
+        grant: str,
+        deadline_at: Any,
+        backoff_base: float,
+    ) -> dict[str, Any]:
+        """Read a closed attempt through its query action; never mint a new one.
+
+        A lost success response replays the same idempotency key and the
+        gateway answers ``attempt_closed``.  The result may still exist, so
+        this asks the attempt's own query action (``video_get`` / ``image_get``)
+        instead of creating a second chargeable attempt.  A query that cannot
+        answer is reported as the closed, unconfirmed outcome.
+        """
+        try:
+            if is_video:
+                data = await self.studio_video_get(
+                    run_id,
+                    node_id,
+                    list_index,
+                    attempt,
+                    grant,
+                    deadline_at,
+                    backoff_base=backoff_base,
+                )
+            else:
+                data = await self.studio_image_get(
+                    run_id,
+                    node_id,
+                    list_index,
+                    attempt,
+                    grant,
+                    deadline_at,
+                    backoff_base=backoff_base,
+                )
+        except ClientError:
+            raise ClientError("attempt_result_unknown") from None
+        if not isinstance(data, dict):
+            raise ClientError("attempt_result_unknown")
+        if is_video:
+            att = data.get("attempt")
+            state = att.get("state") if isinstance(att, dict) else None
+            if state == "succeeded":
+                return data
+            if state in ("failed", "cancelled"):
+                code = att.get("error_code") if isinstance(att, dict) else None
+                raise ClientError(code or f"attempt_{state}")
+            raise ClientError("attempt_result_unknown")
+        state = data.get("state")
+        if state == "succeeded":
+            return data
+        if state in ("failed", "cancelled"):
+            code = data.get("error_code")
+            raise ClientError(
+                code if isinstance(code, str) and code else "attempt_failed"
+            )
+        raise ClientError("attempt_result_unknown")
+
+    async def studio_video_create(
+        self,
+        run_id: str,
+        node_id: str,
+        list_index: int = 0,
+        attempt: int | None = None,
+        prompt: str = "",
+        inputs: dict[str, str] | None = None,
+        grant: str = "",
+        deadline_at: Any = None,
+        *,
+        auto_retry_of_attempt: int | None = None,
+        backoff_base: float = 0.05,
+    ) -> dict[str, Any]:
+        from .execution import get_node_attempt
+
+        cur_attempt = (
+            attempt if attempt is not None else get_node_attempt(node_id, list_index)
+        )
+        path = f"/v1/studio/internal/runs/{run_id}/nodes/{node_id}/video_create"
+        body = {
+            "list_index": list_index,
+            "attempt": cur_attempt,
+            "prompt": prompt,
+        }
+        if inputs:
+            body["inputs"] = inputs
+        if auto_retry_of_attempt is not None:
+            # T-2726: names the failed attempt whose server-side verdict
+            # authorizes this automatic retry. Manual creates omit it.
+            body["auto_retry_of_attempt"] = auto_retry_of_attempt
+        try:
+            data = await self.studio_request_with_replay(
+                "POST", path, body, grant, deadline_at, backoff_base=backoff_base
+            )
+        except ClientError as exc:
+            if exc.code != "attempt_closed":
+                raise
+            return await self._studio_closed_attempt_result(
+                is_video=True,
+                run_id=run_id,
+                node_id=node_id,
+                list_index=list_index,
+                attempt=cur_attempt,
+                grant=grant,
+                deadline_at=deadline_at,
+                backoff_base=backoff_base,
+            )
+        att = data.get("attempt")
+        state = att.get("state") if isinstance(att, dict) else None
+        if state in ("failed", "cancelled"):
+            code = att.get("error_code") if isinstance(att, dict) else None
+            raise ClientError(code or f"attempt_{state}")
+        return data
+
+    async def studio_video_get(
+        self,
+        run_id: str,
+        node_id: str,
+        list_index: int,
+        attempt: int,
+        grant: str,
+        deadline_at: Any = None,
+        *,
+        backoff_base: float = 0.05,
+    ) -> dict[str, Any]:
+        path = f"/v1/studio/internal/runs/{run_id}/nodes/{node_id}/video_get"
+        body = {
+            "list_index": list_index,
+            "attempt": attempt,
+        }
+        return await self.studio_request_with_replay(
+            "POST", path, body, grant, deadline_at, backoff_base=backoff_base
+        )
+
+    async def studio_video_cancel(
+        self,
+        run_id: str,
+        node_id: str,
+        list_index: int,
+        attempt: int,
+        grant: str,
+        deadline_at: Any = None,
+        *,
+        backoff_base: float = 0.05,
+    ) -> dict[str, Any]:
+        path = f"/v1/studio/internal/runs/{run_id}/nodes/{node_id}/video_cancel"
+        body = {
+            "list_index": list_index,
+            "attempt": attempt,
+        }
+        return await self.studio_request_with_replay(
+            "POST", path, body, grant, deadline_at, backoff_base=backoff_base
+        )
+
+    async def studio_concat_create(
+        self,
+        run_id: str,
+        node_id: str,
+        list_index: int,
+        attempt: int,
+        interaction_ids: list[str],
+        grant: str,
+        deadline_at: Any = None,
+        *,
+        backoff_base: float = 0.05,
+    ) -> dict[str, Any]:
+        path = f"/v1/studio/internal/runs/{run_id}/nodes/{node_id}/concat_create"
+        body = {
+            "list_index": list_index,
+            "attempt": attempt,
+            "interaction_ids": interaction_ids,
+        }
+        return await self.studio_request_with_replay(
+            "POST", path, body, grant, deadline_at, backoff_base=backoff_base
+        )
+
+    async def studio_concat_get(
+        self,
+        run_id: str,
+        node_id: str,
+        list_index: int,
+        attempt: int,
+        grant: str,
+        deadline_at: Any = None,
+        *,
+        backoff_base: float = 0.05,
+    ) -> dict[str, Any]:
+        path = f"/v1/studio/internal/runs/{run_id}/nodes/{node_id}/concat_get"
+        body = {
+            "list_index": list_index,
+            "attempt": attempt,
+        }
+        return await self.studio_request_with_replay(
+            "POST", path, body, grant, deadline_at, backoff_base=backoff_base
+        )
+
+    async def studio_image_get(
+        self,
+        run_id: str,
+        node_id: str,
+        list_index: int,
+        attempt: int,
+        grant: str,
+        deadline_at: Any = None,
+        *,
+        backoff_base: float = 0.05,
+    ) -> dict[str, Any]:
+        """Read this attempt's terminal image state; never places an order."""
+        path = f"/v1/studio/internal/runs/{run_id}/nodes/{node_id}/image_get"
+        body = {
+            "list_index": list_index,
+            "attempt": attempt,
+        }
+        return await self.studio_request_with_replay(
+            "POST", path, body, grant, deadline_at, backoff_base=backoff_base
+        )
+
+    async def studio_image_create(
+        self,
+        run_id: str,
+        node_id: str,
+        list_index: int = 0,
+        attempt: int | None = None,
+        prompt: str = "",
+        grant: str = "",
+        deadline_at: Any = None,
+        *,
+        backoff_base: float = 0.05,
+    ) -> dict[str, Any]:
+        """POST the image node's request; the gateway snapshots and prices it."""
+        from .execution import get_node_attempt
+
+        cur_attempt = (
+            attempt if attempt is not None else get_node_attempt(node_id, list_index)
+        )
+        path = f"/v1/studio/internal/runs/{run_id}/nodes/{node_id}/image_create"
+        # The gateway snapshotted model and aspect_ratio at run creation;
+        # its image_create body refuses unknown fields, so never resend them.
+        body = {
+            "list_index": list_index,
+            "attempt": cur_attempt,
+            "prompt": prompt,
+        }
+        try:
+            data = await self.studio_request_with_replay(
+                "POST", path, body, grant, deadline_at, backoff_base=backoff_base
+            )
+        except ClientError as exc:
+            if exc.code != "attempt_closed":
+                raise
+            return await self._studio_closed_attempt_result(
+                is_video=False,
+                run_id=run_id,
+                node_id=node_id,
+                list_index=list_index,
+                attempt=cur_attempt,
+                grant=grant,
+                deadline_at=deadline_at,
+                backoff_base=backoff_base,
+            )
+        if data.get("state") == "failed":
+            code = data.get("error_code")
+            raise ClientError(
+                code if isinstance(code, str) and code else "attempt_failed"
+            )
+        return data
+
+    async def studio_media_upload(
+        self,
+        run_id: str,
+        node_id: str,
+        field: str,
+        list_index: int,
+        content: bytes,
+        content_type: str,
+        grant: str,
+        deadline_at: Any = None,
+        *,
+        backoff_base: float = 0.05,
+    ) -> str:
+        """PUT one image input to the internal upload route; returns the ref."""
+        import urllib.parse
+
+        deadline_ts = self._normalize_deadline(deadline_at)
+        path = (
+            f"/v1/studio/internal/runs/{run_id}/nodes/{node_id}/inputs/"
+            f"{urllib.parse.quote(field, safe='')}"
+        )
+        if list_index:
+            path += f"?list_index={int(list_index)}"
+        url = urllib.parse.urljoin(
+            self._settings.api_origin.rstrip("/") + "/", path.lstrip("/")
+        )
+        headers = {
+            "Authorization": f"Bearer {grant}",
+            "Content-Type": content_type,
+        }
+        if deadline_ts is not None and time.time() >= deadline_ts:
+            raise ClientError("run_deadline_exceeded")
+        last: ClientError | None = None
+        for try_idx in range(1, 7):
+            if deadline_ts is not None and time.time() >= deadline_ts:
+                raise ClientError("run_deadline_exceeded")
+            retryable = False
+            try:
+                resp = await self._send_request(
+                    "PUT", url, content=content, headers=headers
+                )
+                if resp.status_code in (502, 503, 504):
+                    retryable = True
+                    last = ClientError("upload_failed", status_code=resp.status_code)
+                else:
+                    data = self._handle_response(resp)
+                    ref = data.get("upload_ref")
+                    if not isinstance(ref, str) or not ref:
+                        raise ClientError("invalid_upload_ticket")
+                    return ref
+            except ClientError as exc:
+                if exc.code in ("network_error", "timeout"):
+                    retryable = True
+                    last = exc
+                else:
+                    raise
+            if not retryable or try_idx >= 6:
+                break
+            if deadline_ts is not None and time.time() >= deadline_ts:
+                raise ClientError("run_deadline_exceeded")
+            await asyncio.sleep(backoff_base * (2 ** (try_idx - 1)))
+        raise last or ClientError("upload_failed")
+
+    async def images_generate(
+        self,
+        body: dict,
+        *,
+        idempotency_key: str | None = None,
+        timeout: float = 120.0,
+        sleep: Any = None,
+    ) -> dict[str, Any]:
+        """Direct (non-hosted) POST /v1/images/generations with Idempotency-Key.
+
+        Accepts both synchronous 200 ``data`` responses and 202 accepted
+        pending orders. When ``idempotency_key`` is provided, freezes the
+        serialized body bytes and retries transport/5xx/malformed ambiguity up
+        to three attempts total with the exact same key and bytes. 4xx is never
+        retried.
+        """
+        self.last_image_status_code = None
+        self.last_image_interaction_id = None
+
+        if idempotency_key is not None:
+            self._validate_idempotency_key(idempotency_key)
+
+        if not isinstance(body, dict):
+            raise ClientError("invalid_body")
+
+        serialized_bytes = json.dumps(
+            body, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if idempotency_key is not None:
+            headers["Idempotency-Key"] = idempotency_key
+
+        max_attempts = 3 if idempotency_key is not None else 1
+        attempts = 0
+        last_error: ClientError | None = None
+
+        old_timeout = self._http.timeout
+        self._http.timeout = httpx.Timeout(timeout, connect=10.0)
+        try:
+            while attempts < max_attempts:
+                attempts += 1
+                try:
+                    resp = await self._send_request(
+                        "POST",
+                        "/v1/images/generations",
+                        content=serialized_bytes,
+                        headers=headers,
+                    )
+                    retry_after = _parse_retry_after(resp.headers.get("retry-after"))
+
+                    if 200 <= resp.status_code < 300:
+                        try:
+                            payload = resp.json()
+                        except (ValueError, TypeError):
+                            if max_attempts > 1:
+                                last_error = ClientError(
+                                    "malformed_response",
+                                    status_code=resp.status_code,
+                                    retry_after_seconds=retry_after,
+                                )
+                                continue
+                            raise ClientError(
+                                "invalid_json",
+                                status_code=resp.status_code,
+                                retry_after_seconds=retry_after,
+                            ) from None
+
+                        if not isinstance(payload, dict):
+                            if max_attempts > 1:
+                                last_error = ClientError(
+                                    "malformed_response",
+                                    status_code=resp.status_code,
+                                    retry_after_seconds=retry_after,
+                                )
+                                continue
+                            raise ClientError(
+                                "invalid_response_shape",
+                                status_code=resp.status_code,
+                                retry_after_seconds=retry_after,
+                            )
+
+                        header_iid = resp.headers.get("x-inferway-interaction-id")
+                        if isinstance(header_iid, str):
+                            header_iid = header_iid.strip() or None
+                        else:
+                            header_iid = None
+                        self.last_image_status_code = resp.status_code
+                        self.last_image_interaction_id = header_iid
+                        return payload
+
+                    if 400 <= resp.status_code < 500:
+                        self._handle_response(resp)
+
+                    last_error = ClientError(
+                        "server_error",
+                        status_code=resp.status_code,
+                        retry_after_seconds=retry_after,
+                    )
+
+                except ClientError as exc:
+                    if exc.status_code is not None and 400 <= exc.status_code < 500:
+                        raise
+                    if exc.code in (
+                        "redirect_refused",
+                        "unauthorized_origin",
+                        "invalid_idempotency_key",
+                    ):
+                        raise
+                    last_error = exc
+
+                if attempts < max_attempts and sleep is not None:
+                    delay = last_error.retry_after_seconds if last_error else None
+                    if delay is not None and delay > 0:
+                        await sleep(delay)
+
+            if last_error is not None:
+                raise last_error
+
+            raise ClientError("create_ambiguous")
+        finally:
+            self._http.timeout = old_timeout
 
 
 def create_client(settings: ClientSettings) -> InferwayClient:

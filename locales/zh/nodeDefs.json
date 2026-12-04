@@ -223,8 +223,8 @@
     }
   },
   "InferwayPromptExpand": {
-    "display_name": "Inferway 提示词扩写（MiMo）",
-    "description": "用 inferway/mimo-v2.6-flash 把一句简短的想法扩写成能直接用的视频提示词，按 token 从这个 profile 的余额扣费。输入不变时再运行，ComfyUI 通常直接用缓存；重启、用了 --cache-none 或缓存被清掉后会重新扣费",
+    "display_name": "Inferway 提示词扩写",
+    "description": "用选中的写作模型把一句简短的想法扩写成能直接用的视频提示词，按 token 从这个 profile 的余额扣费。输入不变时再运行，ComfyUI 通常直接用缓存；重启、用了 --cache-none 或缓存被清掉后会重新扣费",
     "inputs": {
       "profile": {
         "name": "profile",
@@ -237,6 +237,10 @@
       "language": {
         "name": "语言",
         "tooltip": "提示词用什么语言；auto 表示跟想法的语言一致"
+      },
+      "model": {
+        "name": "写作模型",
+        "tooltip": "用哪个写作模型扩写；换型号价格也会跟着变"
       }
     },
     "outputs": {
@@ -245,5 +249,152 @@
         "tooltip": "能直接接到“生成视频”节点的视频提示词"
       }
     }
+  },
+  "InferwayStoryboard": {
+    "display_name": "Inferway 分镜",
+    "description": "把一个想法拆成 2–8 个镜头。把输出列表接到视频节点的提示词，每个镜头各跑一次，每段都带上同一个人物描述",
+    "inputs": {
+      "profile": {
+        "name": "profile",
+        "tooltip": "用哪个 API key 的余额付分镜的费用。在“设置 → Inferway”或 Inferway 菜单里添加、切换。"
+      },
+      "idea": {
+        "name": "想法",
+        "tooltip": "要拆成镜头的一句话想法"
+      },
+      "shot_count": {
+        "name": "镜头数",
+        "tooltip": "拆成几个镜头（2–8）"
+      },
+      "character": {
+        "name": "人物描述",
+        "tooltip": "可选。每一段镜头都会原样带上这段描述，让各镜头里都是同一个人"
+      },
+      "language": {
+        "name": "语言",
+        "tooltip": "镜头描述用什么语言；auto 表示跟想法的语言一致"
+      },
+      "model": {
+        "name": "写作模型",
+        "tooltip": "用哪个写作模型写分镜；换型号价格也会跟着变"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "镜头列表",
+        "tooltip": "每个镜头一段提示词，接到视频节点后会按镜头扇出"
+      }
+    }
+  },
+  "InferwayVideoGenerate": {
+    "display_name": "Inferway 视频生成",
+    "description": "用 Inferway 目录里的视频型号生成视频",
+    "inputs": {
+      "model": {
+        "name": "模型",
+        "tooltip": "要用的视频型号"
+      },
+      "prompt": {
+        "name": "提示词",
+        "tooltip": "描述你想要的画面"
+      },
+      "duration_seconds": {
+        "name": "时长（秒）",
+        "tooltip": "视频长度。每个型号支持的时长不同，按秒计费，价格见 https://inferway.ai/zh/pricing"
+      },
+      "aspect_ratio": {
+        "name": "画面比例",
+        "tooltip": "16:9 是横屏，9:16 是竖屏"
+      },
+      "first_frame": {
+        "name": "首帧",
+        "tooltip": "成片从这张图开始。不能和参考图同时用"
+      },
+      "last_frame": {
+        "name": "尾帧",
+        "tooltip": "成片停在这张图上，要和首帧一起用"
+      },
+      "ref_image_1": {
+        "name": "参考图 1",
+        "tooltip": "成片会参考图里的人物或场景；能用几张按所选型号，最多 9 张。不能和首尾帧同时用"
+      },
+      "ref_image_2": {
+        "name": "参考图 2",
+        "tooltip": "成片会参考图里的人物或场景；能用几张按所选型号，最多 9 张。不能和首尾帧同时用"
+      },
+      "ref_image_3": {
+        "name": "参考图 3",
+        "tooltip": "成片会参考图里的人物或场景；能用几张按所选型号，最多 9 张。不能和首尾帧同时用"
+      },
+      "ref_image_4": {
+        "name": "参考图 4",
+        "tooltip": "成片会参考图里的人物或场景；能用几张按所选型号，最多 9 张。不能和首尾帧同时用"
+      },
+      "ref_image_5": {
+        "name": "参考图 5",
+        "tooltip": "成片会参考图里的人物或场景；能用几张按所选型号，最多 9 张。不能和首尾帧同时用"
+      },
+      "ref_image_6": {
+        "name": "参考图 6",
+        "tooltip": "成片会参考图里的人物或场景；能用几张按所选型号，最多 9 张。不能和首尾帧同时用"
+      },
+      "ref_image_7": {
+        "name": "参考图 7",
+        "tooltip": "成片会参考图里的人物或场景；能用几张按所选型号，最多 9 张。不能和首尾帧同时用"
+      },
+      "ref_image_8": {
+        "name": "参考图 8",
+        "tooltip": "成片会参考图里的人物或场景；能用几张按所选型号，最多 9 张。不能和首尾帧同时用"
+      },
+      "ref_image_9": {
+        "name": "参考图 9",
+        "tooltip": "成片会参考图里的人物或场景；能用几张按所选型号，最多 9 张。不能和首尾帧同时用"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "视频",
+        "tooltip": "生成的视频"
+      },
+      "1": {
+        "name": "任务 ID",
+        "tooltip": "这一单的任务 ID，可以填进“取回视频”节点"
+      },
+      "2": {
+        "name": "状态",
+        "tooltip": "任务进展和结果"
+      }
+    }
+  },
+  "InferwayImageGenerate": {
+    "display_name": "Inferway 出图",
+    "description": "用 Inferway 目录里的出图型号生成图片",
+    "inputs": {
+      "model": {
+        "name": "模型",
+        "tooltip": "要用的出图型号"
+      },
+      "prompt": {
+        "name": "提示词",
+        "tooltip": "描述你想要的画面"
+      },
+      "aspect_ratio": {
+        "name": "画面比例",
+        "tooltip": "支持的比例按所选型号，从目录读取"
+      },
+      "profile": {
+        "name": "profile",
+        "tooltip": "用哪个 API key。在“设置 → Inferway”或 Inferway 菜单里添加、切换。"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "图片",
+        "tooltip": "生成的图片"
+      }
+    }
+  },
+  "InferwayVideoConcat": {
+    "description": "只能在 Inferway Studio 中使用"
   }
 }

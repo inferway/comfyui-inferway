@@ -1,4 +1,4 @@
-"""Extra Inferway ComfyUI nodes: recent-interaction history and MiMo prompt expansion.
+"""Extra Inferway ComfyUI nodes: recent-interaction history and prompt expansion.
 
 Both nodes are thin wrappers in the style of ``nodes.py``: the schema lives in
 ``define_schema()``, the transport work is delegated to ``client.py``, and the
@@ -7,6 +7,7 @@ machine-local profile store stays the single source of API keys.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -16,9 +17,11 @@ from comfy_api.latest import io
 
 from .client import create_client
 from .contracts import ContractError
-from .credential_store import is_valid_profile_name, profile_choices
-from .credentials import load_settings
+from .credential_store import is_valid_profile_name
+from .credentials import load_settings, profile_choices, settings_provider
 from .messages import bilingual_errors
+from .model_discovery import ROUTE_WRITING
+from .remote_combo import remote_combo_options
 
 _logger = logging.getLogger(__name__)
 
@@ -33,15 +36,18 @@ HISTORY_STATES: tuple[str, ...] = (
 )
 NO_HISTORY_LINE = "No interactions found."
 
-#: MiMo is Inferway's own chat model; expansion is billed per token.
-PROMPT_EXPAND_MODEL = "inferway/mimo-v2.6-flash"
+#: Local mode (no hosted settings provider) has no Studio catalog to read,
+#: so an empty ``model`` falls back to the historical local chat model.
+#: Hosted runs always carry the user's selected id in the node snapshot.
+LOCAL_DEFAULT_PROMPT_MODEL = "xiaomi/mimo-v2.6-flash"
 PROMPT_EXPAND_MAX_TOKENS = 600
 PROMPT_EXPAND_TEMPERATURE = 0.7
 PROMPT_EXPAND_TRUNCATED_TEXT = (
-    "提示词被截断：MiMo 的回复到了长度上限，结尾可能不完整。"
+    "提示词被截断：回复到了长度上限，结尾可能不完整。"
     "送去生成视频前先看一眼，或者把想法写短一点再扩写。 / "
-    "Prompt truncated: MiMo hit its length limit, so the ending may be cut off. "
-    "Check it before it reaches Generate, or shorten the idea and expand again."
+    "Prompt truncated: the reply hit its length limit, so the ending may be "
+    "cut off. Check it before it reaches Generate, or shorten the idea and "
+    "expand again."
 )
 
 PROMPT_EXPAND_SYSTEM_PROMPT = (
@@ -71,6 +77,20 @@ _USER_FRAMING = {
 _UTC_TO_THE_MINUTE = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z$"
 )
+
+
+def writing_model_options() -> list[str]:
+    """The ``model`` combo options for writing nodes.
+
+    Hosted mode installs ``HostedSettingsProvider`` before ComfyUI loads this
+    extension; its ``writing_models`` are the values this run's graph selects.
+    ComfyUI's ``/prompt`` validation compares a combo value against this list,
+    so an empty list would refuse every non-empty selection (#4092). The empty
+    string is always present: it means "the Studio default".
+    """
+    provider = settings_provider()
+    models = getattr(provider, "writing_models", ()) if provider is not None else ()
+    return ["", *dict.fromkeys(m for m in models if isinstance(m, str) and m)]
 
 
 def build_prompt_expand_messages(idea: str, language: str) -> list[dict]:
@@ -249,7 +269,8 @@ class InferwayH3History(io.ComfyNode):
         state: str = "all",
         **kwargs: Any,
     ) -> io.NodeOutput:
-        if not is_valid_profile_name(profile):
+        # Hosted mode ignores ``profile`` entirely: there is no machine-local key.
+        if settings_provider() is None and not is_valid_profile_name(profile):
             raise ContractError("invalid_profile")
         if type(limit) is not int or isinstance(limit, bool) or not (1 <= limit <= 50):
             raise ContractError("invalid_limit")
@@ -293,17 +314,17 @@ def _show_on_node(text: str, node_id: str | None) -> None:
 
 
 class InferwayPromptExpand(io.ComfyNode):
-    """Expand a short idea into a video prompt with Inferway's MiMo model."""
+    """Expand a short idea into a video prompt with the selected writing model."""
 
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
             node_id="InferwayPromptExpand",
-            display_name="Inferway Prompt Expand (MiMo)",
+            display_name="Inferway Prompt Expand",
             category="Inferway",
             description=(
-                "Expand a short idea into a ready-to-use video prompt with "
-                f"{PROMPT_EXPAND_MODEL}. Billed per token from this profile's "
+                "Expand a short idea into a ready-to-use video prompt with the "
+                "selected writing model. Billed per token from this profile's "
                 "balance. Re-queuing identical inputs usually reuses ComfyUI's "
                 "cache; a restart, --cache-none or cache eviction bills again."
             ),
@@ -313,9 +334,9 @@ class InferwayPromptExpand(io.ComfyNode):
                     options=profile_choices(),
                     default="default",
                     tooltip=(
-                        "API key profile whose balance pays for the MiMo tokens. "
-                        "Add or switch keys: Settings → Inferway, or the "
-                        "Inferway menu."
+                        "API key profile whose balance pays for the writing "
+                        "tokens. Add or switch keys: Settings → Inferway, or "
+                        "the Inferway menu."
                     ),
                 ),
                 io.String.Input(
@@ -329,6 +350,18 @@ class InferwayPromptExpand(io.ComfyNode):
                     options=list(PROMPT_EXPAND_LANGUAGES),
                     default="auto",
                     tooltip="Prompt language; 'auto' answers in the idea's language",
+                ),
+                io.Combo.Input(
+                    "model",
+                    options=writing_model_options(),
+                    default="",
+                    # Local mode fetches the chat-capable text models; hosted
+                    # runs keep the graph's selections and a plain combo.
+                    **remote_combo_options(ROUTE_WRITING),
+                    tooltip=(
+                        "Writing model. Choose another one under Advanced to "
+                        "switch model and price."
+                    ),
                 ),
             ],
             outputs=[
@@ -349,11 +382,13 @@ class InferwayPromptExpand(io.ComfyNode):
         profile: str = "default",
         idea: str = "",
         language: str = "auto",
+        model: str = "",
         **kwargs: Any,
     ) -> io.NodeOutput:
         if not isinstance(idea, str) or not idea.strip():
             raise ContractError("empty_idea")
-        if not is_valid_profile_name(profile):
+        # Hosted mode ignores ``profile`` entirely: there is no machine-local key.
+        if settings_provider() is None and not is_valid_profile_name(profile):
             raise ContractError("invalid_profile")
 
         messages = build_prompt_expand_messages(idea.strip(), language)
@@ -361,12 +396,48 @@ class InferwayPromptExpand(io.ComfyNode):
         settings = load_settings(os.environ, profile=profile)
         client = create_client(settings)
         try:
-            prompt = await client.chat_completion(
-                model=PROMPT_EXPAND_MODEL,
-                messages=messages,
-                max_tokens=PROMPT_EXPAND_MAX_TOKENS,
-                temperature=PROMPT_EXPAND_TEMPERATURE,
-            )
+            provider = settings_provider()
+            if provider is not None and getattr(provider, "run_id", None):
+                run_id = provider.run_id
+                grant = getattr(provider, "grant", provider.settings.api_key)
+                deadline_at = getattr(provider, "deadline_at", None)
+                node_id = kwargs.get("unique_id")
+                if not node_id:
+                    with contextlib.suppress(Exception):
+                        from comfy_execution.utils import get_executing_context
+
+                        ctx = get_executing_context()
+                        if ctx is not None and getattr(ctx, "node_id", None):
+                            node_id = str(ctx.node_id)
+                if not node_id:
+                    node_id = "InferwayPromptExpand"
+                list_index = 0
+                with contextlib.suppress(Exception):
+                    from comfy_execution.utils import get_executing_context
+
+                    ctx = get_executing_context()
+                    if ctx is not None and hasattr(ctx, "list_index"):
+                        list_index = int(ctx.list_index or 0)
+                from .execution import get_node_attempt
+
+                attempt = get_node_attempt(node_id, list_index)
+                prompt = await client.studio_expand(
+                    run_id=run_id,
+                    node_id=node_id,
+                    list_index=list_index,
+                    attempt=attempt,
+                    messages=messages,
+                    grant=grant,
+                    deadline_at=deadline_at,
+                )
+            else:
+                selected = model.strip() if isinstance(model, str) else ""
+                prompt = await client.chat_completion(
+                    model=selected or LOCAL_DEFAULT_PROMPT_MODEL,
+                    messages=messages,
+                    max_tokens=PROMPT_EXPAND_MAX_TOKENS,
+                    temperature=PROMPT_EXPAND_TEMPERATURE,
+                )
         finally:
             await client._http.aclose()
 
@@ -374,7 +445,7 @@ class InferwayPromptExpand(io.ComfyNode):
             # The single output stays clean prompt text; the warning goes on
             # the node itself, where the user sees it before paying for video.
             _logger.warning(
-                "prompt_expand_output_truncated model=%s", PROMPT_EXPAND_MODEL
+                "prompt_expand_output_truncated model=%s", model or "default"
             )
             _show_on_node(PROMPT_EXPAND_TRUNCATED_TEXT, _node_id(cls))
         return io.NodeOutput(prompt)
