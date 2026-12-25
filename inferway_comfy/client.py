@@ -10,7 +10,7 @@ import math
 import random
 import time
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -147,8 +147,10 @@ HOSTED_NODE_READ_TIMEOUT_SECONDS = 360.0
 #: waits in all stay within ``HOSTED_NODE_READ_TIMEOUT_SECONDS``: one text call
 #: lasts at most 335 s on the gateway, so by then the other call has answered or
 #: the supervisor's sweep has made the attempt terminal or unknown. A wait never
-#: crosses ``deadline_at``. Every other 409 is final at once. ``video_create``,
-#: image and concat keep their own handling and do not wait here.
+#: crosses ``deadline_at``. Every other 409 is final at once. ``image_create``
+#: waits the same way: the image keeps being drawn after a dropped connection,
+#: so failing the node here would throw away a finished image.
+#: ``video_create`` and concat keep their own handling and do not wait here.
 HOSTED_IN_FLIGHT_ERROR_TYPE = "attempt_in_flight"
 HOSTED_IN_FLIGHT_WAIT_BASE_SECONDS = 2.0
 HOSTED_IN_FLIGHT_WAIT_MAX_SECONDS = 15.0
@@ -158,12 +160,71 @@ HOSTED_IN_FLIGHT_WAIT_BUDGET_SECONDS = HOSTED_NODE_READ_TIMEOUT_SECONDS
 #: ``_authenticate``) answers 429 ``rate_limit_exceeded`` before it reads the
 #: body or touches an attempt, so replaying the same attempt number cannot place
 #: a second order. The window is 60 s, so the replay waits long enough to reach
-#: the next window (5, 10, 20, 30, 30 s) instead of the 1 s transport backoff,
-#: which would spend all six tries inside the window that refused them. Any other
-#: 429 code (an attempt or in-flight ceiling) is a real refusal and stays final.
+#: the next window (5, 10, 20, 30, 30 s) instead of the transport's short
+#: backoff, which would spend its attempts inside the window that refused
+#: them. Any other 429 code (an attempt or in-flight ceiling) is a real
+#: refusal and stays final.
 HOSTED_THROTTLE_ERROR_TYPE = "rate_limit_exceeded"
 HOSTED_THROTTLE_BACKOFF_BASE_SECONDS = 5.0
 HOSTED_THROTTLE_BACKOFF_MAX_SECONDS = 30.0
+HOSTED_THROTTLE_MAX_ATTEMPTS = 6
+
+#: How long a node call keeps replaying after its connection drops. A single
+#: wait doubles from ``backoff_base`` with +-20 % jitter and is capped at 5 s
+#: after jitter, so the call resumes soon after the connection is back.
+HOSTED_NODE_DISCONNECT_WINDOW_SECONDS = 90.0
+HOSTED_NODE_DISCONNECT_BACKOFF_MAX_SECONDS = 5.0
+HOSTED_NODE_REPLAY_MIN_ATTEMPTS = 6
+#: Cancellation is a best-effort finishing action (the gateway cancels on its
+#: own once the task turns terminal), so keep its old ~1.5 s six-try budget:
+#: the first five backoff waits already total ~1.55 s (min ~1.24 s with
+#: jitter), so a 1 s window ends it at the sixth try and never extends the wait.
+HOSTED_NODE_CANCEL_DISCONNECT_WINDOW_SECONDS = 1.0
+
+
+class _DisconnectWindow:
+    """Counts disconnect-class failures since the first one in one call."""
+
+    def __init__(
+        self,
+        window_seconds: float,
+        min_attempts: int = HOSTED_NODE_REPLAY_MIN_ATTEMPTS,
+    ) -> None:
+        self._window_seconds = window_seconds
+        self._min_attempts = min_attempts
+        self.started_at: float | None = None
+        self.attempts = 0
+
+    def record_failure(self, now: float) -> bool:
+        """Count one disconnect-class failure; False once the window is spent."""
+        if self.started_at is None:
+            self.started_at = now
+        self.attempts += 1
+        return not (
+            self.attempts >= self._min_attempts
+            and now - self.started_at >= self._window_seconds
+        )
+
+    def reset(self) -> None:
+        self.started_at = None
+        self.attempts = 0
+
+
+def _disconnect_backoff_seconds(base: float, attempt: int, jitter: float) -> float:
+    exponent = min(max(attempt - 1, 0), 16)
+    return min(
+        base * (2**exponent) * jitter,
+        HOSTED_NODE_DISCONNECT_BACKOFF_MAX_SECONDS,
+    )
+
+
+def _response_error_code(resp: Any) -> str:
+    err_code = f"http_{resp.status_code}"
+    with contextlib.suppress(Exception):
+        err_data = resp.json().get("error", {})
+        if isinstance(err_data, dict) and "type" in err_data:
+            err_code = err_data["type"]
+    return err_code
 
 
 def _error_type(resp: Any) -> str | None:
@@ -189,6 +250,16 @@ def _retry_after_seconds(resp: Any) -> float | None:
     return min(value, HOSTED_THROTTLE_BACKOFF_MAX_SECONDS)
 
 
+def _throttle_wait_seconds(resp: Any, throttle_attempts: int) -> float:
+    wait = _retry_after_seconds(resp)
+    if wait is not None:
+        return wait
+    return min(
+        HOSTED_THROTTLE_BACKOFF_BASE_SECONDS * (2 ** (throttle_attempts - 1)),
+        HOSTED_THROTTLE_BACKOFF_MAX_SECONDS,
+    )
+
+
 class InferwayClient:
     """Injectable client for Inferway models and interactions API."""
 
@@ -198,10 +269,14 @@ class InferwayClient:
         *,
         settings: ClientSettings | None = None,
         base_origin: str | None = None,
+        clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], Awaitable[Any]] | None = None,
     ) -> None:
         self._http = http
         self._settings = settings
         self._base_origin = base_origin
+        self._clock = clock
+        self._sleep = sleep
         # Set by chat_completion so a caller can notice a truncated answer
         # while the method keeps returning the plain completion text.
         self.last_chat_finish_reason: str | None = None
@@ -237,6 +312,17 @@ class InferwayClient:
                 allowed_hosts = HOSTED_ALLOWED_HOSTS if is_hosted else LOOPBACK_HOSTS
                 if not hostname or hostname not in allowed_hosts:
                     raise ClientError("unauthorized_origin")
+
+    def _now(self) -> float:
+        clock = getattr(self, "_clock", None)
+        return time.time() if clock is None else clock()
+
+    async def _async_sleep(self, delay: float) -> None:
+        sleep = getattr(self, "_sleep", None)
+        if sleep is None:
+            await asyncio.sleep(delay)
+        else:
+            await sleep(delay)
 
     def _verify_origin(self) -> None:
         """Verify the client base origin before sending any authenticated request."""
@@ -287,18 +373,29 @@ class InferwayClient:
         *,
         content: bytes | None = None,
         headers: dict[str, str] | None = None,
+        timeout: httpx.Timeout | None = None,
     ) -> httpx.Response:
         self._verify_origin()
 
         try:
             # Force follow_redirects=False on every request
-            resp = await self._http.request(
-                method,
-                path,
-                content=content,
-                headers=headers,
-                follow_redirects=False,
-            )
+            if timeout is None:
+                resp = await self._http.request(
+                    method,
+                    path,
+                    content=content,
+                    headers=headers,
+                    follow_redirects=False,
+                )
+            else:
+                resp = await self._http.request(
+                    method,
+                    path,
+                    content=content,
+                    headers=headers,
+                    follow_redirects=False,
+                    timeout=timeout,
+                )
         except httpx.TimeoutException:
             raise ClientError("timeout") from None
         except httpx.RequestError:
@@ -310,6 +407,23 @@ class InferwayClient:
             raise ClientError("redirect_refused", status_code=resp.status_code)
 
         return resp
+
+    def _upload_request_timeout(
+        self, deadline_ts: float | None
+    ) -> httpx.Timeout | None:
+        if deadline_ts is None:
+            return None
+        remaining = deadline_ts - self._now()
+        if remaining <= 0:
+            raise ClientError("run_deadline_exceeded")
+        cap = max(0.001, remaining)
+        current = self._http.timeout
+        return httpx.Timeout(
+            connect=cap if current.connect is None else min(current.connect, cap),
+            read=cap if current.read is None else min(current.read, cap),
+            write=cap if current.write is None else min(current.write, cap),
+            pool=cap if current.pool is None else min(current.pool, cap),
+        )
 
     def _handle_response(self, resp: httpx.Response) -> dict:
         retry_after = _parse_retry_after(resp.headers.get("retry-after"))
@@ -746,12 +860,18 @@ class InferwayClient:
         deadline_at: Any = None,
         *,
         backoff_base: float = 0.05,
+        disconnect_window_seconds: float = HOSTED_NODE_DISCONNECT_WINDOW_SECONDS,
     ) -> dict[str, Any]:
         """Execute request to internal node route with same-attempt-number replay.
 
-        Spec §5.3: a lost response and a connection refused during a short listener
-        gap are replayed with the SAME attempt number, at most 6 tries, with backoff,
-        never past deadline_at (a deadline already passed => no try at all).
+        Spec §5.3: a lost response, a connection refused, and a 502/503/504
+        are replayed with the SAME attempt number and same body.
+        Disconnect-class failures are retried until at least 6 tries and
+        ``disconnect_window_seconds`` (90 s) have both elapsed, with jittered
+        doubling waits capped at 5 s. The 429 throttle has its own six-attempt
+        budget and wait schedule, and any non-disconnect answer resets the
+        disconnect clock. Never past deadline_at (a deadline already passed =>
+        no try at all).
         """
         deadline_ts = self._normalize_deadline(deadline_at)
 
@@ -764,24 +884,27 @@ class InferwayClient:
         }
 
         # Spec §5.3: a deadline already passed => no try at all
-        if deadline_ts is not None and time.time() >= deadline_ts:
+        if deadline_ts is not None and self._now() >= deadline_ts:
             raise ClientError("run_deadline_exceeded")
 
-        for try_idx in range(1, 7):
-            if deadline_ts is not None and time.time() >= deadline_ts:
+        disconnect_window = _DisconnectWindow(disconnect_window_seconds)
+        throttle_attempts = 0
+
+        while True:
+            if deadline_ts is not None and self._now() >= deadline_ts:
                 raise ClientError("run_deadline_exceeded")
 
             connect_s = HOSTED_NODE_CONNECT_TIMEOUT_SECONDS
             read_s = HOSTED_NODE_READ_TIMEOUT_SECONDS
             if deadline_ts is not None:
-                remaining = deadline_ts - time.time()
+                remaining = deadline_ts - self._now()
                 if remaining <= 0:
                     raise ClientError("run_deadline_exceeded")
                 connect_s = min(connect_s, max(0.001, remaining))
                 read_s = min(read_s, max(0.001, remaining))
             req_timeout = httpx.Timeout(read_s, connect=connect_s)
 
-            retryable = False
+            wait_kind: str | None = None
             throttle_wait: float | None = None
             try:
                 resp = await self._http.request(
@@ -801,33 +924,26 @@ class InferwayClient:
                     resp.status_code == 429
                     and _error_type(resp) == HOSTED_THROTTLE_ERROR_TYPE
                 ):
-                    if try_idx == 6:
+                    disconnect_window.reset()
+                    throttle_attempts += 1
+                    if throttle_attempts >= HOSTED_THROTTLE_MAX_ATTEMPTS:
                         raise ClientError(
                             HOSTED_THROTTLE_ERROR_TYPE, status_code=resp.status_code
                         )
-                    retryable = True
-                    throttle_wait = _retry_after_seconds(resp)
-                    if throttle_wait is None:
-                        throttle_wait = min(
-                            HOSTED_THROTTLE_BACKOFF_BASE_SECONDS * (2 ** (try_idx - 1)),
-                            HOSTED_THROTTLE_BACKOFF_MAX_SECONDS,
-                        )
+                    wait_kind = "throttle"
+                    throttle_wait = _throttle_wait_seconds(resp, throttle_attempts)
                 elif resp.status_code in (502, 503, 504):
-                    retryable = True
-                    if try_idx == 6:
-                        err_code = f"http_{resp.status_code}"
-                        with contextlib.suppress(Exception):
-                            err_data = resp.json().get("error", {})
-                            if isinstance(err_data, dict) and "type" in err_data:
-                                err_code = err_data["type"]
-                        raise ClientError(err_code, status_code=resp.status_code)
+                    if not disconnect_window.record_failure(self._now()):
+                        raise ClientError(
+                            _response_error_code(resp),
+                            status_code=resp.status_code,
+                        )
+                    wait_kind = "disconnect"
                 else:
-                    err_code = f"http_{resp.status_code}"
-                    with contextlib.suppress(Exception):
-                        err_data = resp.json().get("error", {})
-                        if isinstance(err_data, dict) and "type" in err_data:
-                            err_code = err_data["type"]
-                    raise ClientError(err_code, status_code=resp.status_code)
+                    disconnect_window.reset()
+                    raise ClientError(
+                        _response_error_code(resp), status_code=resp.status_code
+                    )
 
             except (
                 httpx.ConnectError,
@@ -839,25 +955,25 @@ class InferwayClient:
                 httpx.NetworkError,
                 httpx.TimeoutException,
             ) as exc:
-                if deadline_ts is not None and time.time() >= deadline_ts:
+                if deadline_ts is not None and self._now() >= deadline_ts:
                     raise ClientError("run_deadline_exceeded") from exc
-                retryable = True
-                if try_idx == 6:
+                if not disconnect_window.record_failure(self._now()):
                     raise ClientError("network_error") from exc
+                wait_kind = "disconnect"
 
-            if retryable:
-                jitter = random.uniform(0.8, 1.2)
-                if throttle_wait is not None:
-                    backoff = throttle_wait * jitter
-                else:
-                    backoff = min(backoff_base * (2 ** (try_idx - 1)) * jitter, 1.0)
-                if deadline_ts is not None and time.time() + backoff >= deadline_ts:
-                    raise ClientError("run_deadline_exceeded")
-                await asyncio.sleep(backoff)
+            jitter = random.uniform(0.8, 1.2)
+            if wait_kind == "throttle":
+                assert throttle_wait is not None
+                backoff = throttle_wait * jitter
+            else:
+                backoff = _disconnect_backoff_seconds(
+                    backoff_base, disconnect_window.attempts, jitter
+                )
+            if deadline_ts is not None and self._now() + backoff >= deadline_ts:
+                raise ClientError("run_deadline_exceeded")
+            await self._async_sleep(backoff)
 
-        raise ClientError("max_replays_exceeded")
-
-    async def _studio_text_request_waiting_in_flight(
+    async def _studio_request_waiting_in_flight(
         self,
         path: str,
         body: dict[str, Any],
@@ -867,8 +983,8 @@ class InferwayClient:
         backoff_base: float,
         in_flight_wait_base: float,
     ) -> dict[str, Any]:
-        """``studio_request_with_replay`` for a text node, waiting out
-        ``attempt_in_flight`` (T-2910).
+        """``studio_request_with_replay`` for a text or image node, waiting out
+        ``attempt_in_flight``.
 
         Another call is still sending this SAME attempt; its answer is stored
         on the attempt. Wait, then replay the same attempt number with the
@@ -899,9 +1015,9 @@ class InferwayClient:
                 ) * random.uniform(0.8, 1.2)
                 if waited + delay > HOSTED_IN_FLIGHT_WAIT_BUDGET_SECONDS:
                     raise
-                if deadline_ts is not None and time.time() + delay >= deadline_ts:
+                if deadline_ts is not None and self._now() + delay >= deadline_ts:
                     raise ClientError("run_deadline_exceeded") from exc
-            await asyncio.sleep(delay)
+            await self._async_sleep(delay)
             waited += delay
             wait_idx += 1
 
@@ -936,7 +1052,7 @@ class InferwayClient:
         # transport layer above replays (lost response or timeout), always with
         # this same attempt number and the server's idempotency; an
         # ``attempt_in_flight`` answer is waited out the same way (T-2910).
-        data = await self._studio_text_request_waiting_in_flight(
+        data = await self._studio_request_waiting_in_flight(
             path,
             body,
             grant,
@@ -995,7 +1111,7 @@ class InferwayClient:
         # error unchanged; only the transport replays a lost response, always
         # with this same attempt number, and an ``attempt_in_flight`` answer is
         # waited out the same way (T-2910).
-        data = await self._studio_text_request_waiting_in_flight(
+        data = await self._studio_request_waiting_in_flight(
             path,
             body,
             grant,
@@ -1171,7 +1287,13 @@ class InferwayClient:
             "attempt": attempt,
         }
         return await self.studio_request_with_replay(
-            "POST", path, body, grant, deadline_at, backoff_base=backoff_base
+            "POST",
+            path,
+            body,
+            grant,
+            deadline_at,
+            backoff_base=backoff_base,
+            disconnect_window_seconds=HOSTED_NODE_CANCEL_DISCONNECT_WINDOW_SECONDS,
         )
 
     async def studio_concat_create(
@@ -1248,6 +1370,7 @@ class InferwayClient:
         deadline_at: Any = None,
         *,
         backoff_base: float = 0.05,
+        in_flight_wait_base: float = HOSTED_IN_FLIGHT_WAIT_BASE_SECONDS,
     ) -> dict[str, Any]:
         """POST the image node's request; the gateway snapshots and prices it."""
         from .execution import get_node_attempt
@@ -1264,8 +1387,15 @@ class InferwayClient:
             "prompt": prompt,
         }
         try:
-            data = await self.studio_request_with_replay(
-                "POST", path, body, grant, deadline_at, backoff_base=backoff_base
+            # A replay that meets the first call still drawing waits for it
+            # instead of failing the node.
+            data = await self._studio_request_waiting_in_flight(
+                path,
+                body,
+                grant,
+                deadline_at,
+                backoff_base=backoff_base,
+                in_flight_wait_base=in_flight_wait_base,
             )
         except ClientError as exc:
             if exc.code != "attempt_closed":
@@ -1299,6 +1429,7 @@ class InferwayClient:
         deadline_at: Any = None,
         *,
         backoff_base: float = 0.05,
+        disconnect_window_seconds: float = HOSTED_NODE_DISCONNECT_WINDOW_SECONDS,
     ) -> str:
         """PUT one image input to the internal upload route; returns the ref."""
         import urllib.parse
@@ -1317,20 +1448,41 @@ class InferwayClient:
             "Authorization": f"Bearer {grant}",
             "Content-Type": content_type,
         }
-        if deadline_ts is not None and time.time() >= deadline_ts:
+        if deadline_ts is not None and self._now() >= deadline_ts:
             raise ClientError("run_deadline_exceeded")
         last: ClientError | None = None
-        for try_idx in range(1, 7):
-            if deadline_ts is not None and time.time() >= deadline_ts:
+        disconnect_window = _DisconnectWindow(disconnect_window_seconds)
+        throttle_attempts = 0
+        while True:
+            if deadline_ts is not None and self._now() >= deadline_ts:
                 raise ClientError("run_deadline_exceeded")
-            retryable = False
+            req_timeout = self._upload_request_timeout(deadline_ts)
             try:
                 resp = await self._send_request(
-                    "PUT", url, content=content, headers=headers
+                    "PUT",
+                    url,
+                    content=content,
+                    headers=headers,
+                    timeout=req_timeout,
                 )
                 if resp.status_code in (502, 503, 504):
-                    retryable = True
                     last = ClientError("upload_failed", status_code=resp.status_code)
+                elif (
+                    resp.status_code == 429
+                    and _error_type(resp) == HOSTED_THROTTLE_ERROR_TYPE
+                ):
+                    disconnect_window.reset()
+                    throttle_attempts += 1
+                    if throttle_attempts >= HOSTED_THROTTLE_MAX_ATTEMPTS:
+                        self._handle_response(resp)
+                        raise ClientError("rate_limited", status_code=resp.status_code)
+                    backoff = _throttle_wait_seconds(
+                        resp, throttle_attempts
+                    ) * random.uniform(0.8, 1.2)
+                    if deadline_ts is not None and self._now() + backoff >= deadline_ts:
+                        raise ClientError("run_deadline_exceeded")
+                    await self._async_sleep(backoff)
+                    continue
                 else:
                     data = self._handle_response(resp)
                     ref = data.get("upload_ref")
@@ -1339,16 +1491,19 @@ class InferwayClient:
                     return ref
             except ClientError as exc:
                 if exc.code in ("network_error", "timeout"):
-                    retryable = True
                     last = exc
                 else:
                     raise
-            if not retryable or try_idx >= 6:
-                break
-            if deadline_ts is not None and time.time() >= deadline_ts:
+            if not disconnect_window.record_failure(self._now()):
+                raise last or ClientError("upload_failed")
+            backoff = _disconnect_backoff_seconds(
+                backoff_base,
+                disconnect_window.attempts,
+                random.uniform(0.8, 1.2),
+            )
+            if deadline_ts is not None and self._now() + backoff >= deadline_ts:
                 raise ClientError("run_deadline_exceeded")
-            await asyncio.sleep(backoff_base * (2 ** (try_idx - 1)))
-        raise last or ClientError("upload_failed")
+            await self._async_sleep(backoff)
 
     async def images_generate(
         self,
@@ -1473,7 +1628,12 @@ class InferwayClient:
             self._http.timeout = old_timeout
 
 
-def create_client(settings: ClientSettings) -> InferwayClient:
+def create_client(
+    settings: ClientSettings,
+    *,
+    clock: Callable[[], float] | None = None,
+    sleep: Callable[[float], Awaitable[Any]] | None = None,
+) -> InferwayClient:
     """Create an InferwayClient with settings and http client."""
     http = create_http_client(settings)
-    return InferwayClient(http, settings=settings)
+    return InferwayClient(http, settings=settings, clock=clock, sleep=sleep)

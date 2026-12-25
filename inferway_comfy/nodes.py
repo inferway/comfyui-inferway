@@ -7,7 +7,7 @@ from typing import Any
 import torch
 from comfy_api.latest import io
 
-from .contracts import MAX_REF_IMAGE_SLOTS
+from .contracts import H3_RETIRED_VIDEO_MODEL, H3_VIDEO_MODEL, MAX_REF_IMAGE_SLOTS
 from .credentials import profile_choices, video_model_choices
 from .model_discovery import ROUTE_VIDEO
 from .remote_combo import remote_combo_options
@@ -40,8 +40,8 @@ class InferwayH3Generate(io.ComfyNode):
             inputs=[
                 io.Combo.Input(
                     "model",
-                    options=["inferway/minimax-h3-768p"],
-                    default="inferway/minimax-h3-768p",
+                    options=[H3_VIDEO_MODEL, H3_RETIRED_VIDEO_MODEL],
+                    default=H3_VIDEO_MODEL,
                     remote=io.RemoteOptions(
                         route="/inferway/models",
                         refresh_button=True,
@@ -131,7 +131,7 @@ class InferwayH3Generate(io.ComfyNode):
     @classmethod
     async def execute(
         cls,
-        model: str = "inferway/minimax-h3-768p",
+        model: str = H3_VIDEO_MODEL,
         prompt: str = "",
         duration_seconds: int = 5,
         resolution: str = "default",
@@ -180,8 +180,8 @@ class InferwayH3GenerateV2(io.ComfyNode):
             inputs=[
                 io.Combo.Input(
                     "model",
-                    options=["inferway/minimax-h3-768p"],
-                    default="inferway/minimax-h3-768p",
+                    options=[H3_VIDEO_MODEL, H3_RETIRED_VIDEO_MODEL],
+                    default=H3_VIDEO_MODEL,
                     remote=io.RemoteOptions(
                         route="/inferway/models",
                         refresh_button=True,
@@ -279,7 +279,7 @@ class InferwayH3GenerateV2(io.ComfyNode):
     @classmethod
     async def execute(
         cls,
-        model: str = "inferway/minimax-h3-768p",
+        model: str = H3_VIDEO_MODEL,
         prompt: str = "",
         duration_seconds: int = 5,
         resolution: str = "default",

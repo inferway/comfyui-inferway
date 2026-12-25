@@ -2,7 +2,7 @@
   "1": {
     "class_type": "InferwayH3GenerateV2",
     "inputs": {
-      "model": "inferway/minimax-h3-768p",
+      "model": "inferway/minimax-h3-uncensored-768p",
       "prompt": "A cinematic shot of a majestic waterfall cascading down a lush green mountain cliff at sunrise, photorealistic, 4k",
       "duration_seconds": 5,
       "resolution": "default",

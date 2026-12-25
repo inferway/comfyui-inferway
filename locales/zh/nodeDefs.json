@@ -224,7 +224,7 @@
   },
   "InferwayPromptExpand": {
     "display_name": "Inferway 提示词扩写",
-    "description": "用选中的写作模型把一句简短的想法扩写成能直接用的视频提示词，按 token 从这个 profile 的余额扣费。输入不变时再运行，ComfyUI 通常直接用缓存；重启、用了 --cache-none 或缓存被清掉后会重新扣费",
+    "description": "用选中的写作模型把一句简短的想法扩写成能直接用的提示词：一般写视频提示词，结果只接到「Inferway 出图」节点时写图片提示词。按 token 从这个 profile 的余额扣费。输入和接法都不变时再运行，ComfyUI 通常直接用缓存；重启、用了 --cache-none 或缓存被清掉后会重新扣费",
     "inputs": {
       "profile": {
         "name": "profile",
@@ -232,7 +232,7 @@
       },
       "idea": {
         "name": "想法",
-        "tooltip": "一句简短的想法，会扩写成完整的视频提示词"
+        "tooltip": "一句简短的想法，会扩写成完整的提示词"
       },
       "language": {
         "name": "语言",
@@ -246,7 +246,7 @@
     "outputs": {
       "0": {
         "name": "提示词",
-        "tooltip": "能直接接到“生成视频”节点的视频提示词"
+        "tooltip": "能直接接到生成节点的提示词"
       }
     }
   },

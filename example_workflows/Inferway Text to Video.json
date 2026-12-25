@@ -70,10 +70,10 @@
       "properties": {
         "Node name for S&R": "InferwayH3GenerateV2",
         "cnr_id": "inferway-comfy",
-        "ver": "0.1.7"
+        "ver": "0.1.8"
       },
       "widgets_values": [
-        "inferway/minimax-h3-768p",
+        "inferway/minimax-h3-uncensored-768p",
         false,
         "refresh",
         "A cinematic shot of a majestic waterfall cascading down a lush green mountain cliff at sunrise, photorealistic, 4k",

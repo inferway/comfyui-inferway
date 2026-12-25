@@ -9,14 +9,14 @@
 | 文件名 | 核心节点链路 | 功能说明 |
 | --- | --- | --- |
 | `Inferway Text to Video.json` | `InferwayH3GenerateV2` &rarr; `SaveVideo`<br>`InferwayH3GenerateV2` &rarr; `PreviewAny` | 文生视频。填提示词、时长、分辨率和 seed，成片直接交给原生 `SaveVideo` 保存，任务 `interaction_id` 显示在 `PreviewAny` 文本框里，方便复制。 |
-| `Inferway First and Last Frame.json` | `LoadImage` &times;2 &rarr; `InferwayH3GenerateV2` &rarr; `SaveVideo`<br>`InferwayH3GenerateV2` &rarr; `PreviewAny` | 首尾帧生视频。两个 `LoadImage` 分别接 `first_frame` 和 `last_frame`，成片从首帧出发、落到尾帧。只有模型列表当前开放这个模式时才能用，否则服务端以 `mode_unavailable` 拒绝；首尾帧和参考图不能在同一个节点里混用。 |
-| `Inferway Reference Images.json` | `LoadImage` &times;3 &rarr; `InferwayH3GenerateV2` &rarr; `SaveVideo`<br>`InferwayH3GenerateV2` &rarr; `PreviewAny` | 参考图生视频。三个 `LoadImage` 分别接 `ref_image_1` 到 `ref_image_3`，成片参考图里的人物或场景。同样要模型列表开放这个模式才能用，且不能和首尾帧混用。 |
 | `Inferway Resume.json` | `InferwayH3Resume` &rarr; `SaveVideo` | 按任务 ID 取回视频：接着等没等完的任务，或重新下载已完成的视频。不会新下单。 |
 | `Inferway Cancel.json` | `InferwayH3Cancel` &rarr; `PreviewAny` | 取消远端任务，`PreviewAny` 显示服务端给出的处置结果和是否扣费（`status` / charged）。 |
 | `Inferway History.json` | `InferwayH3History` &rarr; `InferwayH3Resume` &rarr; `SaveVideo` | 在画布上列出最近的任务，并把最新一个可取回的任务 ID 直接交给 Resume。 |
-| `Inferway Prompt Expand.json` | `InferwayPromptExpand` &rarr; `InferwayH3GenerateV2` &rarr; `SaveVideo` | 用 MiMo 把一句简短的想法扩写成视频提示词，再交给生成节点。扩写按 token 计费。 |
+| `Inferway Prompt Expand.json` | `InferwayPromptExpand` &rarr; `InferwayH3GenerateV2` &rarr; `SaveVideo` | 用 MiMo 把一句简短的想法扩写成视频提示词，再交给生成节点。扩写按 token 计费。扩写结果只接到「Inferway 出图」节点时，写的是图片提示词。 |
 
 每个 `.json` 旁边同名的 `.jpg` 是模板面板里显示的缩略图。
+
+> **0.1.8 改了什么**：生成节点默认改用 `inferway/minimax-h3-uncensored-768p`，它只收文字，接了图片会在下单前停下；`inferway/minimax-h3-768p` 已不再售卖，只为让存着的旧工作流还能打开。首尾帧和参考图两份示例已拿掉。提示词扩写的结果只接到出图节点时，改写图片提示词。
 
 > **画布格式说明**：本目录的工作流是 ComfyUI 前端画布格式（有 `nodes`、`links`、坐标 `pos`、尺寸 `size` 和 `widgets_values`），可以直接打开；插件根目录 `api_workflows/*.json` 里的是给 HTTP API 用的 Prompt 图，格式不同，也不会出现在模板面板里。
 
@@ -41,12 +41,12 @@
 ### 3.1 `InferwayH3GenerateV2` (生成节点)
 
 示例工作流使用 V2 节点；旧的 `InferwayH3Generate` 标记为 deprecated（显示名 `Inferway H3 Generate (legacy)`），node_id 与输入顺序完全不变，历史工作流照常加载运行。
-- **`model`**：模型标识，默认使用 `inferway/minimax-h3-768p`。
+- **`model`**：模型标识，默认使用 `inferway/minimax-h3-uncensored-768p`（只收文字）。`inferway/minimax-h3-768p` 已不再售卖，列在第二位只为让存着的旧工作流还能打开。
 - **`prompt`**：文本提示词，支持多行输入。可直接在画布文本框中编辑。
 - **`duration_seconds`**：生成视频时长（整秒），当前有效范围为 `5` 至 `10`，`Inferway Text to Video.json` 预设为 `5`。
 - **`resolution`**：分辨率规格，支持 `default`、`1344x768`（横屏）及 `768x1344`（竖屏）。
 - **`seed`**：随机种子。V2 节点用 ComfyUI 原生的整数控件，范围 `0` 到 `18446744073709551615`，默认 `0`；后面的 *control after generate* 默认 `randomize`。注意：每点一次运行就会新下一单并扣费，跟 seed 是不是固定无关；固定 seed 只是让画面尽量接近，不会复用上一单。等待超时后不要再点运行，用 Resume 节点填入任务 id 取回。旧的 `InferwayH3Generate`（legacy）仍是十进制字符串写法，留空表示不传 seed。
-- **可选图片插槽**：节点包含 `first_frame`、`last_frame`、`ref_image_1`、`ref_image_2`、`ref_image_3` 五个 `IMAGE` 输入插槽。在纯文生视频（T2V）场景下，这些插槽保持未连接（`link: null`）即可。
+- **可选图片插槽**：节点包含 `first_frame`、`last_frame`、`ref_image_1`、`ref_image_2`、`ref_image_3` 五个 `IMAGE` 输入插槽。在纯文生视频（T2V）场景下，这些插槽保持未连接（`link: null`）即可。默认型号只收文字，接了图片会在下单前停下：请断开图片，或换用 **Inferway Video Generate** 节点并选能收图片的型号。
 - **`profile`**：配置文件名称，默认固定为 `default`。
 - **`wait_timeout_seconds`**：本地等待时限（秒），默认 `0` 表示按排队状态自动等待（总上限 `7200` 秒），也可显式填 `60` 至 `7200`。到限只是停止本地等待，**不会**取消任务。
 

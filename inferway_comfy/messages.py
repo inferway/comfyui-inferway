@@ -288,6 +288,13 @@ _MESSAGES: dict[str, tuple[str, str]] = {
         "当前模型不支持这种生成方式",
         "That generation mode is not supported",
     ),
+    "model_text_only": (
+        "这个型号只收文字，请断开图片，或换用能收图片的视频节点",
+        (
+            "This model only takes text. Disconnect the image, or use a video node "
+            "that accepts images"
+        ),
+    ),
     "mode_media_conflict": (
         "首尾帧和参考图不能混用，请二选一",
         "First/last frame and reference images cannot be mixed; pick one",

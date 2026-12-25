@@ -9,6 +9,12 @@ from typing import Any
 
 MAX_PROMPT_BYTES = 16384
 MAX_DOWNLOAD_RESULT_BYTES = 1024 * 1024 * 1024  # 1 GiB
+#: The H3 video model on sale. It takes text only.
+H3_VIDEO_MODEL = "inferway/minimax-h3-uncensored-768p"
+#: No longer sold. The H3 nodes keep it as an option so that a workflow saved
+#: with it still loads; nothing offers it to a new one.
+H3_RETIRED_VIDEO_MODEL = "inferway/minimax-h3-768p"
+TEXT_ONLY_VIDEO_MODELS: frozenset[str] = frozenset({H3_VIDEO_MODEL})
 KNOWN_MODES: tuple[str, ...] = ("t2v", "fl2va", "ref2va")
 KNOWN_OUTPUT_MODALITIES: tuple[str, ...] = ("video",)
 FRAME_SLOTS: tuple[str, ...] = ("first_frame", "last_frame")

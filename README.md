@@ -1,15 +1,15 @@
 # Inferway H3 ComfyUI Node Extension
 
-Native ComfyUI custom node extension for [Inferway](https://inferway.ai) H3 video generation (`inferway/minimax-h3-768p`), featuring text-to-video, first/last frame video generation, reference image video generation, task resumption, and remote task cancellation.
+Native ComfyUI custom node extension for [Inferway](https://inferway.ai) H3 video generation (`inferway/minimax-h3-uncensored-768p`), featuring text-to-video, task resumption, and remote task cancellation. **Inferway Video Generate** also takes first/last frame and reference images for models that accept them.
 
 > [!NOTE]
 > **Package**: Published to the ComfyUI Registry as package ID `inferway-comfy` (PublisherId `inferway`, DisplayName `Inferway H3`). Source repository: https://github.com/inferway/comfyui-inferway
 >
 > **Production Acceptance & Verification Boundaries**: Authorized real production acceptance was completed on 2026-09-21 for `inferway/minimax-h3-768p` on Linux (Python 3.12.13, ComfyUI 0.37.0, frontend 1.53.6). macOS has not yet been independently verified. On Windows, 0.1.2 and earlier could not download a finished video (see Section 7.2); 0.1.3 fixes this, and its client package suites run on Windows in CI. 0.1.4 ran end to end on a real Windows 11 host (ComfyUI 0.37.0): a key saved from the in-app dialog, Prompt Expand into Generate, then History into Resume. Real production validation demonstrated exactly one paid create across Generate, Resume, and Cancel workflows. See [Section 7](#7-production-acceptance-evidence--verification-boundaries) for complete verified evidence and boundaries.
 
-Documentation: [ComfyUI installation and setup](https://inferway.ai/docs/comfyui) · [H3 model, capabilities and pricing](https://inferway.ai/model/minimax-h3-768p) · [Video API guide](https://inferway.ai/docs/video).
+Documentation: [ComfyUI installation and setup](https://inferway.ai/docs/comfyui) · [H3 model, capabilities and pricing](https://inferway.ai/model/minimax-h3-uncensored-768p) · [Video API guide](https://inferway.ai/docs/video).
 
-中文文档：[ComfyUI 安装与接入](https://inferway.ai/zh/docs/comfyui) · [H3 模型、能力与价格](https://inferway.ai/zh/model/minimax-h3-768p) · [视频 API 指南](https://inferway.ai/zh/docs/video)。
+中文文档：[ComfyUI 安装与接入](https://inferway.ai/zh/docs/comfyui) · [H3 模型、能力与价格](https://inferway.ai/zh/model/minimax-h3-uncensored-768p) · [视频 API 指南](https://inferway.ai/zh/docs/video)。
 
 ---
 
@@ -56,6 +56,13 @@ From 0.1.6 the node pack tells you when a newer version is published. At most on
 To update, use **Update** on Inferway H3 in ComfyUI-Manager, or run `git pull` in the node folder if you cloned it, then restart ComfyUI.
 
 Requests to the Inferway API carry `User-Agent: inferway-comfy/<version>`, so Inferway can tell which plugin versions are still in use.
+
+### 1.4 What changed in 0.1.8
+
+- The H3 Generate nodes now default to `inferway/minimax-h3-uncensored-768p`. It takes text only: with an image connected, the node stops before placing an order.
+- `inferway/minimax-h3-768p` is no longer sold. It stays in the node's list only so that saved workflows still open.
+- The first/last frame and reference image example workflows have been removed.
+- Prompt Expand writes an image prompt when its text only goes on to Inferway Image Generate.
 
 ---
 
@@ -107,7 +114,7 @@ unchanged; new examples ship with V2.
 Submits an asynchronous video generation task and polls locally for delivery.
 
 - **Inputs**:
-  - `model`: Model identifier, default `inferway/minimax-h3-768p`.
+  - `model`: Model identifier, default `inferway/minimax-h3-uncensored-768p` (text only). `inferway/minimax-h3-768p` is no longer sold; it is listed second only so that a saved workflow still opens.
   - `prompt`: Text prompt for video generation.
   - `duration_seconds`: Video duration in integer seconds (5 to 10, default 5).
   - `resolution`: Resolution preset (`"default"`, `"1344x768"`, `"768x1344"`).
@@ -117,6 +124,7 @@ Submits an asynchronous video generation task and polls locally for delivery.
   - `first_frame` (optional): Initial frame image from a `LoadImage` node.
   - `last_frame` (optional): Final frame image from a `LoadImage` node.
   - `ref_image_1`, `ref_image_2`, `ref_image_3` (optional): Up to 3 reference images.
+  - The image inputs need a model that accepts images. With `inferway/minimax-h3-uncensored-768p` selected, a connected image stops the node before any request; disconnect it, or use **Inferway Video Generate** with a model that accepts images.
   - `profile`: Profile name, default `"default"`.
   - `wait_timeout_seconds`: How long this node keeps waiting locally. `0` (the
     default) waits on the queue automatically, capped at 7200 seconds; `60` to
@@ -175,7 +183,9 @@ Lists this account's most recent video tasks inside ComfyUI, so a workflow that 
 
 ### 3.5 `InferwayPromptExpand` (MiMo Prompt Expansion)
 
-Expands a short idea into a complete video prompt with Inferway's own `inferway/mimo-v2.6-flash` chat model (`POST /v1/chat/completions`, non-streaming), ready to feed into the Generate `prompt` input.
+Expands a short idea into a complete prompt with the `xiaomi/mimo-v2.6-flash` chat model, a third-party model served through Inferway (`POST /v1/chat/completions`, non-streaming), ready to feed into a Generate node's `prompt` input.
+
+It writes a video prompt, including camera movement. When the text only ends up at **Inferway Image Generate**, directly or through other text nodes, it writes an image prompt instead. Every other wiring, including both image and video, gets the video prompt.
 
 - **Inputs**:
   - `profile`: Profile name, default `"default"`. **This profile's balance pays for the MiMo tokens.**
@@ -183,8 +193,8 @@ Expands a short idea into a complete video prompt with Inferway's own `inferway/
   - `language`: Prompt language — `auto`, `zh` or `en`, default `auto` (`auto` answers in the language of the idea).
 - **Outputs**:
   - `prompt`: One paragraph of prompt text without preamble, explanation or Markdown.
-- **Billing**: the expansion call is **billed per token** on `inferway/mimo-v2.6-flash`, separately from any video generation charge.
-  - Re-queuing with identical inputs usually reuses ComfyUI's cached text, so the same expansion is not paid for twice. This is best effort: a ComfyUI restart, `--cache-none`, or the cache being evicted under memory pressure runs the expansion again and bills it again (and, at temperature 0.7, may return different text).
+- **Billing**: the expansion call is **billed per token** on `xiaomi/mimo-v2.6-flash`, separately from any video generation charge.
+  - Re-queuing with identical inputs and wiring usually reuses ComfyUI's cached text, so the same expansion is not paid for twice. Rewiring it from video to image (or back) runs it, and bills it, again. This is best effort: a ComfyUI restart, `--cache-none`, or the cache being evicted under memory pressure runs the expansion again and bills it again (and, at temperature 0.7, may return different text).
   - A failed expansion is not cached. In particular, a 30-second timeout can arrive after the service has already finished and billed the tokens, so re-queuing after a timeout may bill a second expansion.
   - If the reply hits the token limit, the node keeps the text but shows `提示词被截断…` / `Prompt truncated…` on the node. Read the prompt before it reaches a paid Generate node, or shorten the idea and expand again.
 
@@ -259,14 +269,10 @@ The CLI lists IDs, model, status, creation time and source key name. It does not
 After installing the node pack, click **Templates** in ComfyUI's left sidebar and pick **Inferway examples** under Extensions: every canvas workflow below is listed there with a preview, and one click loads it. You can also open one with **Ctrl+O** from [`example_workflows/`](example_workflows/README.md):
 
 - [Text to video](<example_workflows/Inferway Text to Video.json>): Generate, save an MP4, and display the interaction ID.
-- [First and last frame](<example_workflows/Inferway First and Last Frame.json>): Load an opening and a closing image, generate the shot between them, and save an MP4. Available only while the live model catalog advertises the mode.
-- [Reference images](<example_workflows/Inferway Reference Images.json>): Load up to three reference images to keep the generated shot visually consistent with them. Available only while the live model catalog advertises the mode.
 - [Resume](<example_workflows/Inferway Resume.json>): Enter an existing interaction ID to retrieve its video without creating another task.
 - [Cancel](<example_workflows/Inferway Cancel.json>): Enter the target interaction ID and inspect the visible outcome and `charged` value.
 - [History](<example_workflows/Inferway History.json>): List recent tasks on the canvas and hand the newest resumable interaction ID straight to Resume.
 - [Prompt expand](<example_workflows/Inferway Prompt Expand.json>): Expand a short idea with MiMo and feed the result into Generate.
-
-The image workflows open with empty `LoadImage` nodes outlined in red until you choose your own images; that is ComfyUI's normal missing-input marker.
 
 Generate/Resume/Cancel node paths were exercised against production, while the canvas JSON files were separately validated in native ComfyUI (0.37.0, frontend 1.53.6) against the loopback API.
 
@@ -275,12 +281,10 @@ Generate/Resume/Cancel node paths were exercised against production, while the c
 Sample API-format workflow definitions are included in the [`api_workflows/`](api_workflows/) directory. They are for the ComfyUI HTTP API, not for the canvas, so they are kept out of the template browser:
 
 1. [`api_workflows/t2v.json`](api_workflows/t2v.json): Text-to-video workflow (`InferwayH3GenerateV2` -> `SaveVideo`).
-2. [`api_workflows/first-last-frame.json`](api_workflows/first-last-frame.json): First and last frame video workflow.
-3. [`api_workflows/reference-images.json`](api_workflows/reference-images.json): Multi-image reference video workflow.
-4. [`api_workflows/resume.json`](api_workflows/resume.json): Resumption workflow (`InferwayH3Resume` -> `SaveVideo`).
-5. [`api_workflows/cancel.json`](api_workflows/cancel.json): Explicit remote cancellation workflow (`InferwayH3Cancel`).
-6. [`api_workflows/history.json`](api_workflows/history.json): Recent-history workflow (`InferwayH3History` -> `InferwayH3Resume` -> `SaveVideo`).
-7. [`api_workflows/prompt-expand-t2v.json`](api_workflows/prompt-expand-t2v.json): Prompt expansion workflow (`InferwayPromptExpand` -> `InferwayH3GenerateV2` -> `SaveVideo`).
+2. [`api_workflows/resume.json`](api_workflows/resume.json): Resumption workflow (`InferwayH3Resume` -> `SaveVideo`).
+3. [`api_workflows/cancel.json`](api_workflows/cancel.json): Explicit remote cancellation workflow (`InferwayH3Cancel`).
+4. [`api_workflows/history.json`](api_workflows/history.json): Recent-history workflow (`InferwayH3History` -> `InferwayH3Resume` -> `SaveVideo`).
+5. [`api_workflows/prompt-expand-t2v.json`](api_workflows/prompt-expand-t2v.json): Prompt expansion workflow (`InferwayPromptExpand` -> `InferwayH3GenerateV2` -> `SaveVideo`).
 
 ### Submitting API Format Workflows
 
@@ -293,7 +297,6 @@ curl -X POST http://127.0.0.1:8188/prompt \
 ```
 
 > [!NOTE]
-> - For image-input workflows (`first-last-frame.json`, `reference-images.json`), place your input images in ComfyUI's `input/` folder and match the filenames.
 > - For resume and cancel workflows (`resume.json`, `cancel.json`), replace `YOUR_INTERACTION_ID` with your actual task ID.
 
 ---
@@ -314,7 +317,7 @@ Authorized real production acceptance was completed on **2026-09-21** for the H3
 - **Verified Platform**: The verified host platform for the final continuation was Linux, Python 3.12.13, ComfyUI 0.37.0, frontend 1.53.6.
 
 ### 7.2 Verification Boundaries & Policies
-- **Capability Boundary**: At the 2026-09-21 acceptance, production offered text-to-video only. Since then the live model catalog advertises `t2v`, `fl2va` and `ref2va`; on 2026-10-01 one first/last-frame and one reference-image order each ran end to end against production through the HTTP API (not through ComfyUI). Image modes are allowed only when the live model catalog advertises them.
+- **Capability Boundary**: At the 2026-09-21 acceptance, production offered text-to-video only. Since then the live model catalog advertises `t2v`, `fl2va` and `ref2va`; on 2026-10-01 one first/last-frame and one reference-image order each ran end to end against production through the HTTP API (not through ComfyUI). Image modes are allowed only when the live model catalog advertises them. Those observations are about `inferway/minimax-h3-768p`, which is no longer sold; `inferway/minimax-h3-uncensored-768p` takes text only.
 - **Audio Scope**: The observed AAC result proves the tested path and media pipeline preservation, not that every future response from the service is guaranteed to contain AAC audio.
 - **Platform Scope**: Linux is verified end to end. Up to 0.1.2, every Windows download failed after the order had been charged: the media cache called `os.getuid()`, which Windows does not have, and opened the file without `O_BINARY`, which corrupts the video. 0.1.3 fixes both, and CI runs the client package suites, media download included, with Windows behavior simulated on Linux (`check_windows_compat.py`); there is no real Windows CI run. A full ComfyUI session on Windows and anything on macOS have not been independently verified.
 - **Publication Status**: Published to the ComfyUI Registry as `inferway-comfy` and to the public repository https://github.com/inferway/comfyui-inferway; the node is searchable and installable from ComfyUI-Manager.

@@ -13,8 +13,13 @@ _logger = logging.getLogger(__name__)
 
 
 def _static_model_options() -> list[str]:
-    """Static ``model`` options of the generate node, used when discovery fails."""
+    """The models on sale among the generate node's static ``model`` options.
+
+    Used when discovery cannot answer. The node schema also lists the retired
+    model so that saved workflows load; the dropdown does not offer it.
+    """
     try:
+        from .inferway_comfy.contracts import H3_RETIRED_VIDEO_MODEL
         from .inferway_comfy.nodes import InferwayH3Generate
 
         schema = InferwayH3Generate.GET_SCHEMA()
@@ -22,7 +27,11 @@ def _static_model_options() -> list[str]:
             if getattr(item, "id", None) == "model":
                 options = getattr(item, "options", None)
                 if isinstance(options, list) and options:
-                    return [str(option) for option in options]
+                    return [
+                        str(option)
+                        for option in options
+                        if option != H3_RETIRED_VIDEO_MODEL
+                    ]
     except Exception as exc:  # noqa: BLE001
         _logger.warning(
             "Inferway static model options unavailable: %s", type(exc).__name__

@@ -47,7 +47,8 @@ LANGS: tuple[str, ...] = ("auto", "zh", "en")
 #: tells the user how to select or configure one.
 WRITING_MODEL_CATALOG_ENV = "INFERWAY_WRITING_MODEL_CATALOG"
 
-_FENCE_RE = re.compile(r"```(?:[A-Za-z0-9_-]+)?\s*(.*?)\s*```", re.DOTALL)
+_FENCE_LINE_RE = re.compile(r"^```(?:[A-Za-z0-9_-]+)?[ \t]*$")
+_FENCE_OPEN_RE = re.compile(r"```[A-Za-z0-9_-]*")
 
 _SYSTEM = (
     "You split one idea into exactly {shot_count} video shots. Output only a "
@@ -116,24 +117,184 @@ def local_writing_model(selected: Any, environ: Mapping[str, str] | None = None)
     return default_id
 
 
+class _GroupEnds:
+    """Where the ``[`` or ``{`` groups of one text close.
+
+    Quoted strings and their escapes win over brackets, so a ``]`` or ``}``
+    inside a shot or a note never closes a group early, and only the bracket
+    that returns the depth to zero closes it. Reading starts outside a string
+    at every group, whatever the text before it left open.
+
+    One right-to-left pass per bracket kind answers every position.
+    Scanning forward from each group again made an answer of 50,000 unclosed
+    ``[`` hold the process for over a minute.
+    """
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._tables: dict[str, list[int]] = {}
+
+    def end(self, start: int) -> int | None:
+        """Index of the bracket closing the group at ``start``, or ``None``."""
+        opening = self._text[start]
+        table = self._tables.get(opening)
+        if table is None:
+            table = self._first_unmatched(opening, "]" if opening == "[" else "}")
+            self._tables[opening] = table
+        found = table[start + 1]
+        return found if found >= 0 else None
+
+    def _first_unmatched(self, opening: str, closing: str) -> list[int]:
+        """Per index, the first ``closing`` without its ``opening``, or -1."""
+        text = self._text
+        length = len(text)
+        unmatched = [-1] * (length + 1)
+        # Per index, the quote that ends a string already open there, or -1.
+        quote = [-1] * (length + 2)
+        for index in range(length - 1, -1, -1):
+            char = text[index]
+            after = unmatched[index + 1]
+            if char == '"':
+                string_end = quote[index + 1]
+                after = unmatched[string_end + 1] if string_end >= 0 else -1
+                quote[index] = index
+            elif char == "\\":
+                quote[index] = quote[index + 2]
+            else:
+                quote[index] = quote[index + 1]
+                if char == closing:
+                    after = index
+                elif char == opening:
+                    after = unmatched[after + 1] if after >= 0 else -1
+            unmatched[index] = after
+        return unmatched
+
+
+def _lone_json_array(text: str) -> Any:
+    decoder = json.JSONDecoder()
+    groups = _GroupEnds(text)
+    value: Any = None
+    found = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "[":
+            try:
+                value, index = decoder.raw_decode(text, index)
+            except RecursionError:
+                return None  # nested deeper than any shot list
+            except ValueError:
+                end = groups.end(index)
+                if end is None:
+                    return None
+                index = end + 1
+                continue
+            if found:
+                return None
+            found = True
+            continue
+        if char == "{":
+            end = groups.end(index)
+            if end is None:
+                return None
+            index = end + 1
+            continue
+        index += 1
+    if not found:
+        return None
+    return value
+
+
+def _first_fence_outside_strings(text: str) -> int | None:
+    """Position of the first ```` ``` ```` outside a JSON value's strings.
+
+    Backticks inside a JSON string are shot content, not fence
+    structure. A string state is tracked only inside a recognised
+    JSON value -- a lone double quote in the surrounding prose (``Lens 2"
+    wide``) is an ordinary character, not the opening of a JSON string. At a
+    ``[`` or ``{`` the scan skips the whole value by its string-aware end,
+    whether or not it is valid JSON, so paired ``` inside a shot string is no
+    longer read as an outer fence; one that never closes is an ordinary
+    character. The first ``` outside any value opens the single-line fence.
+    ``None`` when the text holds no ``` outside a value.
+    """
+    groups = _GroupEnds(text)
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "[" or char == "{":
+            end = groups.end(index)
+            index = end + 1 if end is not None else index + 1
+            continue
+        if char == "`" and text.startswith("```", index):
+            return index
+        index += 1
+    return None
+
+
+def _fenced_body(text: str) -> str | None:
+    """The body of an outer Markdown fence, or ``None`` when there is none.
+
+    Only an *outer* fence delimits the answer -- from the first line
+    that is ```` ``` ```` (optionally with a language tag) to the last line
+    that is ```` ``` ````. Paired ```` ``` ```` inside the answer (code shown
+    on screen in a shot description) are content, not fence structure, so a
+    bare JSON array whose strings hold fences is no longer cut at its first
+    inner fence, and an outer ```` ```json ```` fence that contains inner
+    fences is unwrapped whole instead of ending at the first inner one.
+
+    A legacy single-line fence (```` ```json [...] ``` ````,
+    optionally surrounded by prose) is recognized only when its opening ```
+    sits outside a JSON double-quoted string: backticks inside a shot string
+    are content, not fence structure. The last ``` closes the body, so paired
+    inner backticks inside JSON strings stay in it. An
+    empty fenced body is returned as ``""`` so the caller refuses it rather
+    than falling back to examples in the surrounding prose.
+    """
+    lines = text.splitlines()
+    fence_lines = [
+        index for index, line in enumerate(lines) if _FENCE_LINE_RE.match(line.strip())
+    ]
+    if len(fence_lines) >= 2:
+        body = "\n".join(lines[fence_lines[0] + 1 : fence_lines[-1]])
+        return body.strip()
+    start = _first_fence_outside_strings(text)
+    if start is not None:
+        opening = _FENCE_OPEN_RE.match(text, start)
+        closing = text.rfind("```", start + 3)
+        if opening is not None and closing >= 0:
+            return text[opening.end() : closing].strip()
+    return None
+
+
+def _extract_json_array(text: str) -> Any:
+    if not isinstance(text, str):
+        return None
+    candidate = text.strip()
+    if not candidate:
+        return None
+    try:
+        return json.loads(candidate)
+    except (ValueError, RecursionError):
+        pass  # bad or too deeply nested JSON; the steps below are the real check
+    fenced = _fenced_body(candidate)
+    if fenced is not None:
+        if not fenced:
+            return None
+        try:
+            return json.loads(fenced)
+        except (ValueError, RecursionError):
+            pass  # bad or too deeply nested JSON; the parser below is the real check
+        return _lone_json_array(fenced)
+    return _lone_json_array(candidate)
+
+
 def parse_storyboard_output(
     text: str, *, shot_count: int, character: str
 ) -> list[str] | None:
     """The local copy of the gateway parser: fence-tolerant JSON + strict shape."""
-    if not isinstance(text, str):
-        return None
-    candidate = text.strip()
-    fence = _FENCE_RE.search(candidate)
-    if fence is not None:
-        candidate = fence.group(1).strip()
-    value: Any = None
-    try:
-        value = json.loads(candidate)
-    except Exception:  # noqa: BLE001 - the bounds below are the real check
-        start, end = candidate.find("["), candidate.rfind("]")
-        if start != -1 and end > start:
-            with contextlib.suppress(Exception):
-                value = json.loads(candidate[start : end + 1])
+    value = _extract_json_array(text)
     if not isinstance(value, list) or len(value) != shot_count:
         return None
     required = character.strip()

@@ -50,19 +50,39 @@ PROMPT_EXPAND_TRUNCATED_TEXT = (
     "expand again."
 )
 
-PROMPT_EXPAND_SYSTEM_PROMPT = (
-    "You rewrite a short idea into one paragraph of prompt text for AI video "
-    "generation.\n"
-    "- Output exactly one paragraph of prompt text that can be used as-is for "
-    "video generation.\n"
-    "- Describe the subject, the action, the scene, the camera movement, the "
-    "lighting and the atmosphere.\n"
+PROMPT_EXPAND_IMAGE_TRUNCATED_TEXT = (
+    "提示词被截断：回复到了长度上限，结尾可能不完整。"
+    "送去出图前先看一眼，或者把想法写短一点再扩写。 / "
+    "Prompt truncated: the reply hit its length limit, so the ending may be "
+    "cut off. Check it before it reaches Image Generate, or shorten the idea "
+    "and expand again."
+)
+
+#: The rules that do not depend on what the prompt is for.
+_PROMPT_EXPAND_COMMON_RULES = (
     "- Keep it under 120 words in English, or under 200 Chinese characters.\n"
     "- Match the language of the user's idea unless the user explicitly asks "
     "for another language.\n"
     "- No preamble, no explanation, no Markdown, no quotation marks around the "
     "prompt.\n"
     "- Never invent people's names or brands that the input does not mention."
+)
+
+PROMPT_EXPAND_SYSTEM_PROMPT = (
+    "You rewrite a short idea into one paragraph of prompt text for AI video "
+    "generation.\n"
+    "- Output exactly one paragraph of prompt text that can be used as-is for "
+    "video generation.\n"
+    "- Describe the subject, the action, the scene, the camera movement, the "
+    "lighting and the atmosphere.\n" + _PROMPT_EXPAND_COMMON_RULES
+)
+PROMPT_EXPAND_IMAGE_SYSTEM_PROMPT = (
+    "You rewrite a short idea into one paragraph of prompt text for AI image "
+    "generation.\n"
+    "- Output exactly one paragraph of prompt text that can be used as-is for "
+    "image generation.\n"
+    "- Describe the subject, the action, the scene, the composition, the "
+    "lighting and the atmosphere.\n" + _PROMPT_EXPAND_COMMON_RULES
 )
 
 #: Per-language framing for the user turn; ``auto`` adds no language demand.
@@ -72,6 +92,28 @@ _USER_FRAMING = {
     "zh": "把下面的想法扩写成中文视频提示词：\n\n{idea}",
     "en": "Expand the idea below into an English video prompt:\n\n{idea}",
 }
+_IMAGE_USER_FRAMING = {
+    "auto": "Expand this idea into an image prompt:\n\n{idea}",
+    "zh": "把下面的想法扩写成中文图片提示词：\n\n{idea}",
+    "en": "Expand the idea below into an English image prompt:\n\n{idea}",
+}
+
+#: What an expansion is written for.
+TARGET_VIDEO = "video"
+TARGET_IMAGE = "image"
+_IMAGE_PROMPT_INPUTS = frozenset({("InferwayImageGenerate", "prompt")})
+#: The nodes that generate media. A text that reaches one of them goes no
+#: further; reaching anything but an image prompt means "not images only".
+_GENERATE_NODES = frozenset(
+    {
+        "InferwayImageGenerate",
+        "InferwayH3Generate",
+        "InferwayH3GenerateV2",
+        "InferwayVideoGenerate",
+    }
+)
+#: Nodes that only show a text; they do not say what it is for.
+_DISPLAY_NODES = frozenset({"PreviewAny"})
 
 # "YYYY-MM-DDTHH:MM[:SS[.fff]]Z" -- anything else is shown as it arrived.
 _UTC_TO_THE_MINUTE = re.compile(
@@ -93,14 +135,81 @@ def writing_model_options() -> list[str]:
     return ["", *dict.fromkeys(m for m in models if isinstance(m, str) and m)]
 
 
-def build_prompt_expand_messages(idea: str, language: str) -> list[dict]:
+def build_prompt_expand_messages(
+    idea: str, language: str, target: str = TARGET_VIDEO
+) -> list[dict]:
     """Assemble the system + user turns for one expansion request."""
     if language not in _USER_FRAMING:
         raise ContractError("invalid_language")
+    if target == TARGET_IMAGE:
+        system, framing = PROMPT_EXPAND_IMAGE_SYSTEM_PROMPT, _IMAGE_USER_FRAMING
+    else:
+        system, framing = PROMPT_EXPAND_SYSTEM_PROMPT, _USER_FRAMING
     return [
-        {"role": "system", "content": PROMPT_EXPAND_SYSTEM_PROMPT},
-        {"role": "user", "content": _USER_FRAMING[language].format(idea=idea)},
+        {"role": "system", "content": system},
+        {"role": "user", "content": framing[language].format(idea=idea)},
     ]
+
+
+def prompt_expand_target(graph: dict, node_id: str) -> str:
+    """``image`` when the text of ``node_id`` only ends up making images.
+
+    ``graph`` is an API-format prompt. The text is followed through every node
+    that is fed by it until it reaches a node that generates media. A video
+    node, a node that generates from something other than its prompt, or a
+    chain ending in a node this cannot judge all answer ``video``, as does a
+    text that is not wired to anything.
+    """
+    consumers: dict[str, list[tuple[str, str, str]]] = {}
+    for consumer_id, node in graph.items():
+        if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
+            continue
+        for name, value in node["inputs"].items():
+            # A link is [source node id, output slot].
+            if isinstance(value, list) and len(value) == 2:
+                consumers.setdefault(str(value[0]), []).append(
+                    (str(consumer_id), str(node.get("class_type")), name)
+                )
+
+    reaches_image = False
+    seen = {node_id}
+    pending = [node_id]
+    while pending:
+        for consumer_id, class_type, name in consumers.get(pending.pop(), []):
+            if (class_type, name) in _IMAGE_PROMPT_INPUTS:
+                reaches_image = True
+            elif class_type in _GENERATE_NODES:
+                return TARGET_VIDEO
+            elif consumer_id not in consumers:
+                if class_type not in _DISPLAY_NODES:
+                    return TARGET_VIDEO
+            elif consumer_id not in seen:
+                seen.add(consumer_id)
+                pending.append(consumer_id)
+    return TARGET_IMAGE if reaches_image else TARGET_VIDEO
+
+
+def _running_expand_target() -> str:
+    """:func:`prompt_expand_target` for the node ComfyUI is working on now.
+
+    Read from the running queue entry, not from the ``PROMPT`` hidden input:
+    ComfyUI calls ``fingerprint_inputs`` without the graph, and the cache key
+    and the request have to come from the same answer. Never raises, because a
+    failing fingerprint reruns, and bills, the node on every queue.
+    """
+    try:
+        from comfy_execution.utils import get_executing_context
+        from server import PromptServer
+
+        context = get_executing_context()
+        running, _ = PromptServer.instance.prompt_queue.get_current_queue_volatile()
+        for item in running:
+            # (number, prompt_id, prompt, extra_data, outputs, sensitive)
+            if item[1] == context.prompt_id:
+                return prompt_expand_target(item[2], str(context.node_id))
+    except Exception as exc:  # noqa: BLE001
+        _logger.debug("Inferway prompt graph unreadable: %s", type(exc).__name__)
+    return TARGET_VIDEO
 
 
 def _as_text(value: object) -> str:
@@ -314,7 +423,7 @@ def _show_on_node(text: str, node_id: str | None) -> None:
 
 
 class InferwayPromptExpand(io.ComfyNode):
-    """Expand a short idea into a video prompt with the selected writing model."""
+    """Expand a short idea into a video or image prompt with a writing model."""
 
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -323,10 +432,12 @@ class InferwayPromptExpand(io.ComfyNode):
             display_name="Inferway Prompt Expand",
             category="Inferway",
             description=(
-                "Expand a short idea into a ready-to-use video prompt with the "
-                "selected writing model. Billed per token from this profile's "
-                "balance. Re-queuing identical inputs usually reuses ComfyUI's "
-                "cache; a restart, --cache-none or cache eviction bills again."
+                "Expand a short idea into a ready-to-use prompt with the selected "
+                "writing model: a video prompt, or an image prompt when the text "
+                "only goes on to Inferway Image Generate. Billed per token from "
+                "this profile's balance. Re-queuing with the same inputs and "
+                "wiring usually reuses ComfyUI's cache; a restart, --cache-none "
+                "or cache eviction bills again."
             ),
             inputs=[
                 io.Combo.Input(
@@ -343,7 +454,7 @@ class InferwayPromptExpand(io.ComfyNode):
                     "idea",
                     multiline=True,
                     default="",
-                    tooltip="Short idea to expand into a full video prompt",
+                    tooltip="Short idea to expand into a full prompt",
                 ),
                 io.Combo.Input(
                     "language",
@@ -366,14 +477,18 @@ class InferwayPromptExpand(io.ComfyNode):
             ],
             outputs=[
                 io.String.Output(
-                    "prompt", tooltip="Video prompt text ready for Generate"
+                    "prompt", tooltip="Prompt text ready for a Generate node"
                 ),
             ],
             hidden=[io.Hidden.unique_id],
         )
 
-    # No fingerprint_inputs override on purpose: with ComfyUI's default caching
-    # the same idea expands once, so re-queuing does not bill the same tokens.
+    @classmethod
+    def fingerprint_inputs(cls, **kwargs: Any) -> Any:
+        # ComfyUI's cache key covers a node's inputs and what feeds it, never
+        # what it feeds, so a rewired output would get the old text back. The
+        # value stays equal while the target does: same wiring, no second bill.
+        return _running_expand_target()
 
     @classmethod
     @bilingual_errors
@@ -391,7 +506,8 @@ class InferwayPromptExpand(io.ComfyNode):
         if settings_provider() is None and not is_valid_profile_name(profile):
             raise ContractError("invalid_profile")
 
-        messages = build_prompt_expand_messages(idea.strip(), language)
+        target = _running_expand_target()
+        messages = build_prompt_expand_messages(idea.strip(), language, target)
 
         settings = load_settings(os.environ, profile=profile)
         client = create_client(settings)
@@ -447,5 +563,10 @@ class InferwayPromptExpand(io.ComfyNode):
             _logger.warning(
                 "prompt_expand_output_truncated model=%s", model or "default"
             )
-            _show_on_node(PROMPT_EXPAND_TRUNCATED_TEXT, _node_id(cls))
+            warning = (
+                PROMPT_EXPAND_IMAGE_TRUNCATED_TEXT
+                if target == TARGET_IMAGE
+                else PROMPT_EXPAND_TRUNCATED_TEXT
+            )
+            _show_on_node(warning, _node_id(cls))
         return io.NodeOutput(prompt)

@@ -30,7 +30,7 @@
       "properties": {
         "Node name for S&R": "InferwayPromptExpand",
         "cnr_id": "inferway-comfy",
-        "ver": "0.1.7"
+        "ver": "0.1.8"
       },
       "widgets_values": [
         "default",
@@ -113,10 +113,10 @@
       "properties": {
         "Node name for S&R": "InferwayH3GenerateV2",
         "cnr_id": "inferway-comfy",
-        "ver": "0.1.7"
+        "ver": "0.1.8"
       },
       "widgets_values": [
-        "inferway/minimax-h3-768p",
+        "inferway/minimax-h3-uncensored-768p",
         false,
         "refresh",
         "A lone lighthouse keeper bars the door as the storm rolls in, cinematic, 4k",

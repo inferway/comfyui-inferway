@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import logging
 import math
 import os
@@ -29,6 +30,10 @@ UPLOAD_PATH_RE = re.compile(
 _IS_WINDOWS = os.name == "nt"
 
 _logger = logging.getLogger(__name__)
+
+#: The upload route's cap for one input picture.
+MAX_INPUT_IMAGE_BYTES = 10 * 1024 * 1024
+_INPUT_JPEG_QUALITIES = (95, 85)
 
 # Query keys that mark a URL as signed: S3/R2 presigned (X-Amz-*), generic
 # Signature/Credential/token. Any one of them redacts the whole query.
@@ -148,6 +153,27 @@ async def upload_studio_input(
     )
 
 
+def encode_input_image(picture: Any) -> tuple[bytes, str]:
+    """Encode one PIL picture for upload: PNG, or JPEG when the PNG is too large.
+
+    A generated 2K picture can pass the cap as a PNG. A picture with an alpha
+    channel stays a PNG or is refused, since a JPEG would drop the alpha.
+    """
+    attempts: list[tuple[str, dict[str, Any]]] = [("PNG", {})]
+    if picture.mode in ("L", "RGB"):
+        attempts += [
+            ("JPEG", {"quality": quality, "subsampling": 0})
+            for quality in _INPUT_JPEG_QUALITIES
+        ]
+    for image_format, options in attempts:
+        buffer = io.BytesIO()
+        picture.save(buffer, format=image_format, **options)
+        data = buffer.getvalue()
+        if len(data) <= MAX_INPUT_IMAGE_BYTES:
+            return data, f"image/{image_format.lower()}"
+    raise ContractError("image_oversized")
+
+
 async def upload_image(
     api_http: httpx.AsyncClient,
     *,
@@ -191,7 +217,7 @@ async def upload_image(
     if len(content) != declared_content_length:
         raise ContractError("invalid_content_length")
 
-    if len(content) > 10 * 1024 * 1024:
+    if len(content) > MAX_INPUT_IMAGE_BYTES:
         raise ContractError("invalid_content_length")
 
     if content_type not in ("image/png", "image/jpeg", "image/webp"):

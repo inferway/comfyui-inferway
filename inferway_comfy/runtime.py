@@ -33,7 +33,9 @@ from PIL import Image
 
 from .client import create_client
 from .contracts import (
+    H3_VIDEO_MODEL,
     SHA256_HEX_RE,
+    TEXT_ONLY_VIDEO_MODELS,
     ContractError,
     DownloadSpec,
     read_models,
@@ -60,6 +62,7 @@ from .execution import (
 from .media import (
     MediaCache,
     download_result,
+    encode_input_image,
     upload_image,
     upload_studio_input,
 )
@@ -615,7 +618,7 @@ async def download_and_wrap_video(
 
 @_bilingual_errors
 async def execute_generate(
-    model: str = "inferway/minimax-h3-768p",
+    model: str = H3_VIDEO_MODEL,
     prompt: str = "",
     duration_seconds: int = 5,
     resolution: str = "default",
@@ -762,7 +765,13 @@ async def execute_generate(
             "ref_image_29": ref_image_29,
             "ref_image_30": ref_image_30,
         }
+        # Refused here, before the first upload or order request.
+        if model in TEXT_ONLY_VIDEO_MODELS and any(
+            image is not None for image in images.values()
+        ):
+            raise ContractError("model_text_only")
         image_bytes: dict[str, bytes] = {}
+        image_types: dict[str, str] = {}
         for sname, img_tensor in images.items():
             if img_tensor is not None:
                 if (
@@ -789,12 +798,9 @@ async def execute_generate(
                 else:
                     raise ContractError("invalid_image_channels")
 
-                buf = io.BytesIO()
-                pil_img.save(buf, format="PNG")
-                png_data = buf.getvalue()
-                if len(png_data) > 10 * 1024 * 1024:
-                    raise ContractError("image_oversized")
-                image_bytes[sname] = png_data
+                image_bytes[sname], image_types[sname] = await asyncio.to_thread(
+                    encode_input_image, pil_img
+                )
 
         # Slot relationship validation before upload
         attached_slots = set(image_bytes.keys())
@@ -852,7 +858,7 @@ async def execute_generate(
                         field=sname,
                         list_index=slot.list_index or 0,
                         content=raw_bytes,
-                        content_type="image/png",
+                        content_type=image_types[sname],
                         grant=grant,
                         deadline_at=deadline_at,
                     )
@@ -989,7 +995,7 @@ async def execute_generate(
                 ticket = await run_interruptible(
                     client.prepare_upload(
                         purpose=purpose,
-                        content_type="image/png",
+                        content_type=image_types[sname],
                         content_length=len(raw_bytes),
                     )
                 )
@@ -1004,7 +1010,7 @@ async def execute_generate(
                         api_origin=settings.api_origin,
                         upload_path=upload_url,
                         content=raw_bytes,
-                        content_type="image/png",
+                        content_type=image_types[sname],
                         declared_content_length=len(raw_bytes),
                         development_mode=settings.development_mode,
                     )
